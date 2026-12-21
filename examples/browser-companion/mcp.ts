@@ -5,20 +5,49 @@ import { tools } from "./protocol";
 
 const send = (reply: object) =>
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...reply }) + "\n");
-const relay = createConnection(socketPath);
-relay.on("error", () => console.error("Start the browser companion relay first."));
-relay.on("close", () => process.exit(1));
-createInterface({ input: relay }).on("line", (line) => {
-  const { id, result } = JSON.parse(line);
-  const { image, ...rest } = result;
-  const content: object[] = [{ type: "text", text: JSON.stringify(image ? rest : result) }];
-  if (typeof image === "string" && image.startsWith("data:image/jpeg;base64,")) {
-    content.push({ type: "image", mimeType: "image/jpeg", data: image.slice(23) });
-  }
-  send({ id, result: { content, isError: !!result.error } });
-});
+const pending = new Set<string | number>();
+let relay: ReturnType<typeof createConnection> | undefined;
+function channel() {
+  if (relay && !relay.destroyed) return relay;
+  const connection = createConnection(socketPath);
+  relay = connection;
+  const fail = () => {
+    if (relay !== connection) return;
+    relay = undefined;
+    for (const id of pending)
+      send({
+        id,
+        result: {
+          isError: true,
+          content: [{ type: "text", text: "Relay unavailable. Check sharing before retrying." }],
+        },
+      });
+    pending.clear();
+  };
+  connection.on("error", fail).on("close", fail);
+  const lines = createInterface({ input: connection });
+  lines.on("error", fail);
+  lines.on("line", (line) => {
+    if (connection !== relay) return;
+    try {
+      const { id, result } = JSON.parse(line);
+      if (result == null) throw Error("Missing result");
+      if (!pending.delete(id)) return;
+      const { image, ...rest } = result;
+      const content: object[] = [{ type: "text", text: JSON.stringify(image ? rest : result) }];
+      if (typeof image === "string" && image.startsWith("data:image/jpeg;base64,")) {
+        content.push({ type: "image", mimeType: "image/jpeg", data: image.slice(23) });
+      }
+      send({ id, result: { content, isError: !!result.error } });
+    } catch {
+      connection.destroy();
+      fail();
+    }
+  });
+  return connection;
+}
 createInterface({ input: process.stdin })
-  .on("close", () => relay.end())
+  .on("close", () => relay?.end())
   .on("line", (line) => {
     let request;
     try {
@@ -47,10 +76,13 @@ createInterface({ input: process.stdin })
       case "tools/list":
         return send({ id, result: { tools } });
       case "tools/call":
-        if (params && tools.some((t) => t.name === params.name))
-          return relay.write(
+        if (params && tools.some((t) => t.name === params.name)) {
+          const conn = channel();
+          pending.add(id);
+          return conn.write(
             JSON.stringify({ id, name: params.name, arguments: params.arguments }) + "\n",
           );
+        }
         return send({ id, error: { code: -32602, message: "Unknown tool" } });
       default:
         return send({ id, error: { code: -32601, message: "Method not found" } });

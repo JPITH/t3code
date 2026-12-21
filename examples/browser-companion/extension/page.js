@@ -72,8 +72,11 @@ export function stepInPage(step, origin, session) {
   )
     return { error: "Stale reference. Take another snapshot." };
   if (step.action === "fill" && editable(node)) {
+    node.focus();
+    if (!node.isConnected || !editable(node)) return { error: "Field changed" };
     node.value = step.text;
     node.dispatchEvent(new Event("input", { bubbles: true }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
     return { filled: true };
   }
   if (

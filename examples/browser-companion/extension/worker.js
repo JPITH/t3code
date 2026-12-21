@@ -61,7 +61,11 @@ async function connect() {
       expiry = setTimeout(stop, 120000);
     }
     if (msg.type === "stop") stop();
-    if (msg.type === "run" && msg.label === label && grant && !running) void run(msg, grant);
+    if (msg.type === "run" && msg.label === label) {
+      if (!grant || running)
+        send({ type: "result", id: msg.id, label, error: "Busy or not shared" });
+      else void run(msg, grant);
+    }
   };
 }
 async function share(expected, tabId, capture, expectedUrl) {

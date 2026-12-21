@@ -10,6 +10,7 @@ type Browser = {
   id: string;
   name?: string;
   owner?: Socket;
+  expiry?: Timer;
   label?: string;
   shared?: boolean;
   pending?: { id: string; resolve: (value: unknown) => void; timer: Timer };
@@ -23,6 +24,8 @@ function release(peer: Peer, reason: string) {
     b.pending.resolve({ error: reason });
     delete b.pending;
   }
+  clearTimeout(b.expiry);
+  delete b.expiry;
   delete b.owner;
   delete b.label;
   delete b.shared;
@@ -44,12 +47,13 @@ async function route(owner: Socket, name: string, args: Record<string, unknown>)
       ...(b.owner === owner ? { group: b.label } : {}),
     }));
   const peer = typeof args.browser === "string" && browsers.get(args.browser);
-  if (!peer) throw Error("Browser disconnected");
+  if (!peer || peer.readyState !== 1) throw Error("Browser disconnected");
   const b = peer.data;
   if (b.owner && b.owner !== owner) throw Error("Browser busy");
   if (name === "browser_request") {
     if (!b.owner) {
       b.owner = owner;
+      b.expiry = setTimeout(() => release(peer, "Request expired"), 120000);
       b.label = "T3 · " + crypto.randomUUID().slice(0, 6).toUpperCase();
       peer.send(JSON.stringify({ type: "request", label: b.label }));
     }
@@ -108,7 +112,11 @@ const endpoint = Bun.serve({
           peer.send(JSON.stringify({ type: "ready", id: b.id }));
         } else if (msg.type === "ping") peer.send('{"type":"pong"}');
         else if (b.owner && msg.label === b.label) {
-          if (msg.type === "approved") b.shared = true;
+          if (msg.type === "approved" && !b.shared) {
+            clearTimeout(b.expiry);
+            b.expiry = setTimeout(() => release(peer, "Sharing expired"), 600000);
+            b.shared = true;
+          }
           if (msg.type === "stop") release(peer, "Sharing ended");
           if (msg.type === "result" && b.pending && msg.id === b.pending.id) {
             clearTimeout(b.pending.timer);
@@ -141,9 +149,10 @@ createServer((owner) => {
       const req = JSON.parse(line);
       id = req.id;
       const result = await route(owner, req.name, req.arguments ?? {});
-      owner.write(JSON.stringify({ id, result }) + "\n");
+      if (owner.writable && !owner.destroyed) owner.write(JSON.stringify({ id, result }) + "\n");
     } catch (error) {
-      owner.write(JSON.stringify({ id, result: { error: String(error) } }) + "\n");
+      if (owner.writable && !owner.destroyed)
+        owner.write(JSON.stringify({ id, result: { error: String(error) } }) + "\n");
     }
   });
 }).listen(socketPath, () =>
