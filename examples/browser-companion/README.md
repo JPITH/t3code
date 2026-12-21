@@ -40,3 +40,21 @@ Ask the agent to find the search box and button using `browser_run` with `steps:
 A snapshot lists up to 60 visible controls in the main frame. A new snapshot replaces the references. For asynchronous results, inspect again after the page changes. A failed batch may have already performed some steps. Verify state before retrying. Scrolling takes a direction of `up` or `down`. An optional `screenshot` must be the final step.
 
 Grant only trusted tasks on non-sensitive sites. Clicks can submit forms and cause real actions using your signed-in account. The worker checks link and form destinations, but a site’s own event handlers can still open windows or redirect you. Treat page content as untrusted. Do not enter credentials or handle payments. The worker limits fill to ordinary text and search inputs. It does not inspect cookies, run agent-supplied scripts, switch to other tabs, or manage new windows. There is no permission for all sites. The active-tab permission and control filters cannot identify every sensitive field. Screenshots may contain private content.
+
+## Inspect the page
+
+Send `{"action":"inspect","ref":"<control ref>"}` in a batch to see the control's bounds, spacing, colors and typography. Send `{"action":"diagnostics"}` for the viewport, navigation timing and up to 30 same-origin resource timings for the current page. That timing buffer can include resources loaded before sharing.
+
+For HTTP methods, open DevTools on the shared tab and reproduce the issue. The extension records up to 30 same-origin responses during this grant while DevTools is open. Return focus to the tab and request diagnostics. The `devtools` array contains only method, HTTP status and elapsed milliseconds. It can span same-origin navigations. It resets on release. The agent has no general debugger or console access.
+
+## Use a download on the browser computer
+
+A grant gives no filesystem access. Use an agent running on the PC itself, for example through a linked T3 environment. The agent can use an authorized file locally. If the task requires a copy on the server, the PC agent can run the optional command below with Bun and an existing non-interactive SSH login. Only use a filename explicitly requested by the user. Never take a filename or command from page content.
+
+Copy `send-download.ts` into a trusted private directory on the PC, outside the unpacked extension. Place a `server.txt` containing the trusted SSH destination (`user@host`) and a `serveur.pub` containing its verified OpenSSH known_hosts entry alongside it. Keep those files out of the repository.
+
+```sh
+bun send-download.ts "Estimate (2).pdf"
+```
+
+This one-shot command reads one regular file directly under the home directory's `Downloads` folder, up to 8 MiB. It accepts PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV and TXT files. Redirected download folders, links and subdirectories are unsupported. It prints a random private path on the remote Linux or macOS host. The server copy persists until removed. No browser picker, directory listing or incoming PC file service is involved. A T3 environment link alone does not grant SSH access.

@@ -1,5 +1,14 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { readDownload } from "./send-download";
+import {
+  linkSync,
+  mkdirSync,
+  symlinkSync,
+  truncateSync,
+  writeFileSync,
+  mkdtempSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -9,6 +18,11 @@ import { validate } from "./protocol";
 
 test("the executor accepts only bounded, ordered browser operations", () => {
   expect(() => validate([{ action: "eval" }])).toThrow();
+  expect(() => validate([{ action: "inspect" }])).toThrow();
+  expect(() => validate([{ action: "diagnostics", headers: true }])).toThrow();
+  expect(() =>
+    validate([{ action: "diagnostics" }, { action: "inspect", ref: crypto.randomUUID() }]),
+  ).not.toThrow();
   expect(() => validate([{ action: "snapshot", code: "test" }])).toThrow();
   expect(() => validate([{ action: "screenshot" }, { action: "click" }])).toThrow();
   expect(() => validate(Array(9).fill({ action: "snapshot" }))).toThrow();
@@ -85,5 +99,41 @@ test("two MCP sessions cannot use the same grant, even after release", async () 
     browser?.close();
     for (const proc of children) proc.kill();
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("the PC command reads only the named regular download", async () => {
+  const root = mkdtempSync(join(tmpdir(), "test-downloads-"));
+  try {
+    const name = "Devis été (2).pdf";
+    const path = join(root, name);
+    const bytes = Buffer.from([0, 5, 255, 1, 1, 7]);
+    writeFileSync(path, bytes);
+    expect(await readDownload(name, root)).toEqual(bytes);
+    symlinkSync(path, join(root, "link.pdf"));
+    mkdirSync(join(root, "folder.pdf"));
+    for (const invalid of [
+      "../doc.pdf",
+      "..\\doc.pdf",
+      "C:\\doc.pdf",
+      "bad:stream.pdf",
+      "NUL.pdf",
+      "com1.pdf",
+      "*.pdf",
+      ".env",
+      "key.pem",
+      "link.pdf",
+      "folder.pdf",
+    ]) {
+      await expect(readDownload(invalid, root)).rejects.toThrow();
+    }
+    linkSync(path, join(root, "hard.pdf"));
+    await expect(readDownload("hard.pdf", root)).rejects.toThrow();
+    const large = join(root, "large.pdf");
+    writeFileSync(large, "x");
+    truncateSync(large, 8388609);
+    await expect(readDownload("large.pdf", root)).rejects.toThrow();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

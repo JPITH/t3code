@@ -37,6 +37,29 @@ export function stepInPage(step, origin, session) {
     )
       .trim()
       .slice(0, 100);
+  if (step.action === "diagnostics") {
+    const [nav] = performance.getEntriesByType("navigation");
+    const resources = performance
+      .getEntriesByType("resource")
+      .filter((entry) => entry.name.startsWith(origin + "/"))
+      .slice(-30)
+      .map((entry) => ({
+        kind: entry.initiatorType,
+        status: entry.responseStatus,
+        durationMs: Math.round(entry.duration),
+        transferBytes: entry.transferSize,
+      }));
+    return {
+      viewport: { width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio },
+      ready: document.readyState,
+      navigation: nav && {
+        firstByteMs: Math.round(nav.responseStart),
+        domReadyMs: Math.round(nav.domContentLoadedEventEnd),
+        loadMs: Math.round(nav.loadEventEnd),
+      },
+      resources,
+    };
+  }
   if (step.action === "snapshot") {
     const refs = new Map();
     globalThis.companion = { session, refs };
@@ -71,6 +94,23 @@ export function stepInPage(step, origin, session) {
     node.matches(":disabled,[aria-disabled=true]")
   )
     return { error: "Stale reference. Take another snapshot." };
+  if (step.action === "inspect") {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    const { display, position, color, backgroundColor, fontSize, fontWeight, padding, margin } =
+      getComputedStyle(node);
+    return {
+      tag: node.localName,
+      rect: { x, y, width, height },
+      display,
+      position,
+      color,
+      backgroundColor,
+      fontSize,
+      fontWeight,
+      padding,
+      margin,
+    };
+  }
   if (step.action === "fill" && editable(node)) {
     node.focus();
     if (!node.isConnected || !editable(node)) return { error: "Field changed" };

@@ -54,8 +54,8 @@ async function refresh(action = "state", args = {}) {
         ? tr("Screenshots allowed", "Captures autorisées")
         : tr("Screenshots off", "Captures désactivées")
       : tr(
-          "Check the group code in T3. The agent can read controls, click and type on this site.",
-          "Vérifie le code du groupe dans T3. L’agent pourra lire les commandes, cliquer et saisir du texte sur ce site.",
+          "Check the group code in T3. The agent can inspect controls and network timing, click and type.",
+          "Vérifie le code du groupe dans T3. L’agent peut inspecter les éléments et les délais réseau, cliquer et écrire.",
         );
     el("capture").hidden = !!s.origin || !allowed;
     el("capture").ariaChecked = "false";

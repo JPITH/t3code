@@ -15,10 +15,14 @@ function badge(text) {
   chrome.action.setBadgeText({ text });
   chrome.action.setBadgeBackgroundColor({ color: "#4338ca" });
 }
+function notifyInspectors() {
+  void chrome.runtime.sendMessage({ type: "inspectChanged" }).catch(() => {});
+}
 function stop() {
   const previous = grant;
   if (label) send({ type: "stop", label });
   label = grant = undefined;
+  if (previous) notifyInspectors();
   clearTimeout(expiry);
   badge(browserId ? "ON" : "");
   if (previous)
@@ -91,11 +95,14 @@ async function share(expected, tabId, capture, expectedUrl) {
       group,
       origin: new URL(tab.url).origin,
       capture,
+      start: Date.now(),
+      responses: [],
       session: crypto.randomUUID(),
     };
     clearTimeout(expiry);
     expiry = setTimeout(stop, 10 * 60 * 1000);
     send({ type: "approved", label });
+    notifyInspectors();
     badge("●");
   } catch (error) {
     await chrome.tabs.ungroup(tab.id);
@@ -138,6 +145,7 @@ async function run(msg, g) {
         });
         if (!injection?.result || injection.result.error)
           throw Error(injection?.result?.error || "Page changed");
+        if (step.action === "diagnostics") injection.result.devtools = g.responses.slice();
         results.push(injection.result);
       }
     }
@@ -175,6 +183,17 @@ chrome.tabs.onUpdated.addListener((id, changes, tab) => {
     stop();
 });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.url === chrome.runtime.getURL("devtools.html")) {
+    if (!grant || grant.tab !== message.tab) return respond(null);
+    const { session, origin, start, responses } = grant;
+    if (message.action === "inspect") return respond({ session, origin, start });
+    if (message.action === "response" && message.session === session) {
+      const { method, status, elapsed } = message;
+      responses.push({ method, status, elapsed });
+      if (responses.length > 30) responses.shift();
+    }
+    return respond(null);
+  }
   if (sender.url !== chrome.runtime.getURL("popup.html")) return;
   (async () => {
     if (message.action === "connect") await connect();
