@@ -103,8 +103,12 @@ export function stepInPage(step, origin, session) {
       return { error: "Link leaves the shared tab or site" };
     const button = node.closest("button");
     if (button?.form && button.type === "submit") {
-      const url = button.hasAttribute("formaction") ? button.formAction : button.form.action;
-      const target = button.getAttribute("formtarget") ?? button.form.getAttribute("target");
+      // A form field named "action" or "getAttribute" can shadow the form's own properties.
+      const action = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "action").get;
+      const url = button.hasAttribute("formaction") ? button.formAction : action.call(button.form);
+      const target =
+        button.getAttribute("formtarget") ??
+        Element.prototype.getAttribute.call(button.form, "target");
       if (!allowed(url, target)) return { error: "Form leaves the shared tab or site" };
     }
     node.click();
