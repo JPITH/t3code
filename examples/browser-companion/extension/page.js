@@ -117,6 +117,9 @@ export function stepInPage(step, origin, session) {
         items.push({
           ref,
           label: label(node),
+          ...(node.hasAttribute("aria-expanded")
+            ? { expanded: node.getAttribute("aria-expanded") === "true" }
+            : {}),
           type: editable(node)
             ? "text"
             : node.getAttribute("role") || node.localName,
@@ -235,30 +238,42 @@ export function stepInPage(step, origin, session) {
         '[aria-haspopup="menu"],[aria-haspopup="listbox"],[role=combobox]',
       )
     ) {
-      const expanded = node.getAttribute("aria-expanded");
-      const down = new PointerEvent("pointerdown", {
-        bubbles: true,
-        cancelable: true,
-        pointerType: "mouse",
-        isPrimary: true,
-        button: 0,
-        buttons: 1,
-      });
-      node.dispatchEvent(down);
-      node.dispatchEvent(
-        new PointerEvent("pointerup", {
-          bubbles: true,
-          pointerType: "mouse",
-          isPrimary: true,
-          button: 0,
-        }),
-      );
-      if (
-        down.defaultPrevented ||
-        !node.isConnected ||
-        expanded !== node.getAttribute("aria-expanded")
-      )
-        return { clicked: true };
+      // Some controls toggle on both pointerdown and click. Never send
+      // both in one turn: framework state can be committed asynchronously.
+      const before = node.getAttribute("aria-expanded");
+      node.click();
+      if (before === null) return { clicked: true };
+      return (async () => {
+        const changed = () => node.getAttribute("aria-expanded") !== before;
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 120));
+        await settle();
+        if (changed()) return { clicked: true, expanded: before === "false" };
+        if (
+          before === "false" &&
+          node.isConnected &&
+          visible(node) &&
+          node.matches("[role=combobox]") &&
+          !node.matches(":disabled,[aria-disabled=true]") &&
+          label(node) === entry.label &&
+          !node.closest("a[href]")
+        ) {
+          // A closed select may only respond to keyboard navigation.
+          node.focus({ preventScroll: true });
+          if (!changed() && document.activeElement === node) {
+            node.dispatchEvent(
+              new KeyboardEvent("keydown", {
+                key: "ArrowDown",
+                code: "ArrowDown",
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          await settle();
+          if (changed()) return { clicked: true, expanded: true };
+        }
+        return { error: "Menu state did not change. Take another snapshot." };
+      })();
     }
     if (
       node.matches(
