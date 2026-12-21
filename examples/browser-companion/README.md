@@ -21,7 +21,7 @@ Never expose this port publicly. Both computers and the local loopback endpoint 
 1. Open `brave://extensions` or `chrome://extensions`, enable developer mode and load the unpacked `extension` directory. Pin the extension. Open it and choose **Connect to T3 Code**.
 2. Ask the agent to call `browser_list`. Match the first eight characters of the browser ID with the popup. Have the agent call `browser_request` with that ID and tell you the group label.
 3. Open an ungrouped web tab in that profile. Click the extension or press Alt+Shift+Y. Check the site and group label. Enable screenshots only if the entire visible page is safe to send to your provider. Choose **Share this tab**. Chrome groups the tab under that label.
-4. Tell the agent to run a snapshot. It can act only from the same MCP connection. A separate agent must request a separate grant. Keep the tab active. Use **Stop sharing** or ask the agent to call `browser_release`. The tab stays open. Use the power icon to disconnect the profile.
+4. Tell the agent to run a snapshot. It can act only from the same MCP connection. A separate agent must request a separate grant. You can switch tabs or windows while the agent works. Only the shared tab receives commands. Screenshots require the shared tab to be visible and active in the focused window. Use **Stop sharing** from any tab in that profile or ask the agent to call `browser_release`. The tab stays open. Use the power icon to disconnect the profile.
 
 A request expires after two minutes. Sharing ends after ten minutes, on leaving the site or group, or on disconnection. Closing the T3 session releases its grant when its MCP process exits. If a browser restarts the extension worker, reconnect manually and ungroup any leftover tab.
 
@@ -45,7 +45,7 @@ Grant only trusted tasks on non-sensitive sites. Clicks can submit forms and cau
 
 Send `{"action":"inspect","ref":"<control ref>"}` in a batch to see the control's bounds, spacing, colors and typography. Send `{"action":"diagnostics"}` for the viewport, navigation timing and up to 30 same-origin resource timings for the current page. That timing buffer can include resources loaded before sharing.
 
-For HTTP methods, open DevTools on the shared tab and reproduce the issue. The extension records up to 30 same-origin responses during this grant while DevTools is open. Return focus to the tab and request diagnostics. The `devtools` array contains only method, HTTP status and elapsed milliseconds. It can span same-origin navigations. It resets on release. The agent has no general debugger or console access.
+For HTTP methods, open DevTools on the shared tab and reproduce the issue. The extension records up to 30 same-origin responses during this grant while DevTools is open. Request diagnostics from the agent. The `devtools` array contains only method, HTTP status and elapsed milliseconds. It can span same-origin navigations. It resets on release. The agent has no general debugger or console access.
 
 ## Use a download on the browser computer
 

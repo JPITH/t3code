@@ -109,18 +109,44 @@ async function share(expected, tabId, capture, expectedUrl) {
     throw error;
   }
 }
+// Browser API errors can include the URL of a page outside the grant.
+class StepError extends Error {}
 async function check(g) {
-  const [tab, win] = await Promise.all([chrome.tabs.get(g.tab), chrome.windows.get(g.window)]);
+  const tab = await chrome.tabs.get(g.tab);
   if (
     grant !== g ||
-    !win.focused ||
-    !tab.active ||
+    tab.id !== g.tab ||
     tab.windowId !== g.window ||
     tab.groupId !== g.group ||
     !tab.url ||
     new URL(tab.url).origin !== g.origin
   )
-    throw Error("Return to the shared tab or share it again.");
+    throw new StepError("Shared tab changed. Share it again.");
+  return tab;
+}
+async function checkCapture(g, epoch) {
+  // captureVisibleTab targets a window. Verify the same visible document on both sides
+  // and reject even a switch away and back while the capture was in flight.
+  const [tab, win, [frame]] = await Promise.all([
+    check(g),
+    chrome.windows.get(g.window),
+    chrome.scripting.executeScript({
+      target: { tabId: g.tab },
+      func: (origin) => location.origin === origin && document.visibilityState === "visible",
+      args: [g.origin],
+    }),
+  ]);
+  if (
+    grant !== g ||
+    epoch !== focusEpoch ||
+    !win.focused ||
+    win.state === "minimized" ||
+    !tab.active ||
+    !frame?.result ||
+    !frame.documentId
+  )
+    throw new StepError("Bring the shared tab to the foreground for screenshots.");
+  return frame.documentId;
 }
 async function run(msg, g) {
   running = true;
@@ -128,23 +154,23 @@ async function run(msg, g) {
   let image;
   try {
     for (const step of msg.steps) {
-      const epoch = focusEpoch;
-      await check(g);
-      if (epoch !== focusEpoch) throw Error("Focus changed");
       if (step.action === "screenshot") {
-        if (!g.capture) throw Error("Screenshots not granted");
+        if (!g.capture) throw new StepError("Screenshots not granted");
+        const epoch = focusEpoch;
+        const documentId = await checkCapture(g, epoch);
         image = await chrome.tabs.captureVisibleTab(g.window, { format: "jpeg", quality: 75 });
-        await check(g);
-        if (epoch !== focusEpoch || image.length > 4000000)
-          throw Error("Tab changed or image too large");
+        if ((await checkCapture(g, epoch)) !== documentId || image.length > 4000000)
+          throw new StepError("Tab changed or image too large");
       } else {
+        await check(g);
         const [injection] = await chrome.scripting.executeScript({
           target: { tabId: g.tab },
           func: stepInPage,
           args: [step, g.origin, g.session],
         });
+        await check(g);
         if (!injection?.result || injection.result.error)
-          throw Error(injection?.result?.error || "Page changed");
+          throw new StepError(injection?.result?.error || "Page changed");
         if (step.action === "diagnostics") injection.result.devtools = g.responses.slice();
         results.push(injection.result);
       }
@@ -157,7 +183,10 @@ async function run(msg, g) {
         label,
         id: msg.id,
         error:
-          "Completed " + results.length + " steps. Check state before retrying. " + error.message,
+          "Completed " +
+          results.length +
+          " steps. Check state before retrying. " +
+          (error instanceof StepError ? error.message : "Shared page unavailable."),
       });
   } finally {
     running = false;

@@ -17,7 +17,8 @@ async function refresh(action = "state", args = {}) {
   try {
     const s = await chrome.runtime.sendMessage({ action, ...args });
     if (s.error) throw Error(s.error);
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] =
+      s.label && !s.origin ? await chrome.tabs.query({ active: true, currentWindow: true }) : [];
     if (current !== revision) return;
     const key = JSON.stringify([s, tab?.id, tab?.url, tab?.groupId]);
     if (key === previous && action === "state") return;
@@ -51,11 +52,11 @@ async function refresh(action = "state", args = {}) {
         : tr("Choose an ungrouped web tab", "Choisis un onglet web hors groupe"));
     el("info").textContent = s.origin
       ? s.capture
-        ? tr("Screenshots allowed", "Captures autorisées")
+        ? tr("Screenshots only in the foreground", "Captures au premier plan uniquement")
         : tr("Screenshots off", "Captures désactivées")
       : tr(
-          "Check the group code in T3. The agent can inspect controls and network timing, click and type.",
-          "Vérifie le code du groupe dans T3. L’agent peut inspecter les éléments et les délais réseau, cliquer et écrire.",
+          "Check the code in T3. The agent can inspect controls and network timing, click and type in the background.",
+          "Vérifie le code dans T3. Même en arrière-plan, l’agent peut inspecter la page et les délais réseau, cliquer et écrire.",
         );
     el("capture").hidden = !!s.origin || !allowed;
     el("capture").ariaChecked = "false";
@@ -67,13 +68,16 @@ async function refresh(action = "state", args = {}) {
       : s.label
         ? tr("Share this tab", "Partager cet onglet")
         : tr("Connect to T3 Code", "Connecter à T3 Code");
-    main.onclick = () =>
-      refresh(s.origin ? "stop" : s.label ? "share" : "connect", {
+    main.onclick = () => {
+      if (s.origin) return refresh("stop");
+      if (!s.label) return refresh("connect");
+      return refresh("share", {
         tab: tab.id,
         url: tab.url,
         label: s.label,
         capture: el("capture").ariaChecked === "true",
       });
+    };
   } catch (error) {
     if (current === revision) el("error").textContent = error.message;
   } finally {

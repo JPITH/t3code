@@ -1,7 +1,6 @@
 // Serialized by chrome.scripting into the top frame's isolated world. No page-supplied code.
 export function stepInPage(step, origin, session) {
-  if (location.origin !== origin || document.visibilityState !== "visible")
-    return { error: "Inactive or changed page" };
+  if (location.origin !== origin) return { error: "Page changed" };
   const visible = (node) => {
     const rect = node.getBoundingClientRect();
     if (
@@ -112,8 +111,6 @@ export function stepInPage(step, origin, session) {
     };
   }
   if (step.action === "fill" && editable(node)) {
-    node.focus();
-    if (!node.isConnected || !editable(node)) return { error: "Field changed" };
     node.value = step.text;
     node.dispatchEvent(new Event("input", { bubbles: true }));
     node.dispatchEvent(new Event("change", { bubbles: true }));
