@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>Browser Companion</title>
+  <link rel="stylesheet" href="popup.css" />
+  <header>
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.8"
+      stroke-linejoin="round"
+    >
+      <rect x="2" y="4" width="20" height="16" rx="3" />
+      <path d="M2 9h20M6 6.5h2m2 0h2M8 13l-2 2 2 2m4 0h5" />
+    </svg>
+    <strong>Browser Companion</strong>
+    <button hidden id="disconnect" title="Disconnect" aria-label="Disconnect">
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-linecap="round"
+        stroke-width="2"
+      >
+        <path d="M12 3v9m-5-7a9 9 0 1 0 10 0" />
+      </svg>
+    </button>
+  </header>
+  <main>
+    <div role="status"><i></i><span id="status"></span><code id="id"></code></div>
+    <section hidden id="request">
+      <h1 id="group"></h1>
+      <div id="site"></div>
+      <p id="info"></p>
+      <button id="capture" type="button" role="switch" aria-checked="false">
+        Allow screenshots even in the background
+      </button>
+    </section>
+    <p id="error" role="alert"></p>
+    <button id="primary">Connect to T3 Code</button>
+  </main>
+  <script src="popup.js"></script>
+</html>

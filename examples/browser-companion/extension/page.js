@@ -1,0 +1,186 @@
+// Serialized by chrome.scripting into the top frame's isolated world. No page-supplied code.
+export function stepInPage(step, origin, session) {
+  if (location.origin !== origin) return { error: "Page changed" };
+  const visible = (node) => {
+    const rect = node.getBoundingClientRect();
+    if (
+      !rect.width ||
+      !rect.height ||
+      rect.bottom <= 0 ||
+      rect.top >= innerHeight ||
+      rect.left >= innerWidth ||
+      rect.right <= 0 ||
+      node.closest("[inert],[aria-hidden=true]")
+    )
+      return false;
+    const x = (Math.max(rect.left, 0) + Math.min(rect.right, innerWidth)) / 2;
+    const y = (Math.max(rect.top, 0) + Math.min(rect.bottom, innerHeight)) / 2;
+    return node.contains(document.elementFromPoint(x, y));
+  };
+  const editable = (node) =>
+    node instanceof HTMLInputElement &&
+    ["text", "search"].includes(node.type) &&
+    !node.readOnly &&
+    (!node.autocomplete || node.autocomplete === "off") &&
+    !/password|secret|token|otp|credit|card|iban|pin|passcode/i.test(
+      [node.name, node.id, node.placeholder, node.ariaLabel].join(" "),
+    );
+  const label = (node) =>
+    (
+      node.ariaLabel ||
+      node.labels?.[0]?.innerText ||
+      node.innerText ||
+      node.placeholder ||
+      node.title ||
+      ""
+    )
+      .trim()
+      .slice(0, 100);
+  if (step.action === "diagnostics") {
+    const [nav] = performance.getEntriesByType("navigation");
+    const resources = performance
+      .getEntriesByType("resource")
+      .filter((entry) => entry.name.startsWith(origin + "/"))
+      .slice(-30)
+      .map((entry) => ({
+        kind: entry.initiatorType,
+        status: entry.responseStatus,
+        durationMs: Math.round(entry.duration),
+        transferBytes: entry.transferSize,
+      }));
+    return {
+      viewport: { width: innerWidth, height: innerHeight, pixelRatio: devicePixelRatio },
+      ready: document.readyState,
+      navigation: nav && {
+        firstByteMs: Math.round(nav.responseStart),
+        domReadyMs: Math.round(nav.domContentLoadedEventEnd),
+        loadMs: Math.round(nav.loadEventEnd),
+      },
+      resources,
+    };
+  }
+  if (step.action === "snapshot") {
+    const refs = new Map();
+    globalThis.companion = { session, refs };
+    const items = [];
+    for (const node of document.querySelectorAll(
+      "button,a[href],input,[role=button],select,textarea",
+    )) {
+      if (!visible(node) || node.matches(":disabled,[aria-disabled=true]")) continue;
+      if ((node instanceof HTMLInputElement && !editable(node)) || node.matches("select,textarea"))
+        continue;
+      const ref = crypto.randomUUID();
+      refs.set(ref, { node, label: label(node) });
+      items.push({ ref, label: label(node), type: editable(node) ? "text" : node.localName });
+      if (items.length === 60) break;
+    }
+    return { origin, title: document.title.slice(0, 120), items };
+  }
+  if (step.action === "scroll") {
+    window.scrollBy({
+      top: innerHeight * (step.direction === "up" ? -0.8 : 0.8),
+      behavior: "instant",
+    });
+    return { scrolled: true };
+  }
+  const state = globalThis.companion;
+  const entry = state?.session === session && state.refs.get(step.ref);
+  const node = entry?.node;
+  if (
+    !node?.isConnected ||
+    !visible(node) ||
+    label(node) !== entry.label ||
+    node.matches(":disabled,[aria-disabled=true]")
+  )
+    return { error: "Stale reference. Take another snapshot." };
+  if (step.action === "inspect") {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    const { display, position, color, backgroundColor, fontSize, fontWeight, padding, margin } =
+      getComputedStyle(node);
+    return {
+      tag: node.localName,
+      rect: { x, y, width, height },
+      display,
+      position,
+      color,
+      backgroundColor,
+      fontSize,
+      fontWeight,
+      padding,
+      margin,
+    };
+  }
+  if (step.action === "fill" && editable(node)) {
+    node.value = step.text;
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+    return { filled: true };
+  }
+  if (
+    step.action === "click" &&
+    node.matches("button,a[href],[role=button]") &&
+    !node.matches("input,textarea,select")
+  ) {
+    const baseTarget = document.querySelector("base[target]")?.target || "_self";
+    const allowed = (url, target) => {
+      const destination = new URL(url, location.href);
+      return (
+        destination.origin === origin &&
+        ["http:", "https:"].includes(destination.protocol) &&
+        (target || baseTarget).toLowerCase() === "_self"
+      );
+    };
+    const link = node.closest("a[href]");
+    if (
+      link &&
+      (!(link instanceof HTMLAnchorElement) ||
+        link.hasAttribute("download") ||
+        !allowed(link.href, link.target))
+    )
+      return { error: "Link leaves the shared tab or site" };
+    const button = node.closest("button");
+    if (button?.form && button.type === "submit") {
+      // A form field named "action" or "getAttribute" can shadow the form's own properties.
+      const action = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "action").get;
+      const url = button.hasAttribute("formaction") ? button.formAction : action.call(button.form);
+      const target =
+        button.getAttribute("formtarget") ??
+        Element.prototype.getAttribute.call(button.form, "target");
+      if (!allowed(url, target)) return { error: "Form leaves the shared tab or site" };
+    }
+    node.click();
+    return { clicked: true };
+  }
+  return { error: "Unsupported control" };
+}
+
+// Isolated world only. Keep page text, layout, pointer targets and keyboard focus intact.
+export function markActivity(origin, session, title) {
+  if (location.origin !== origin) return;
+  const previous = globalThis.companionActivity;
+  if (!title && previous?.session !== session) return;
+  previous?.remove();
+  if (!title) return;
+  const host = document.createElement("div");
+  host.style.cssText =
+    "all:initial!important;position:fixed!important;top:8px!important;right:12px!important;" +
+    "z-index:2147483647!important;pointer-events:none!important;user-select:none!important";
+  const mark = document.createElement("span");
+  mark.setAttribute("role", "status");
+  mark.setAttribute("aria-label", title);
+  mark.style.cssText =
+    "display:block;background:#5740c9;color:white;font:700 14px/24px system-ui;" +
+    "border-radius:8px;padding:0 7px;box-shadow:0 0 0 1px #fff,0 2px 6px #0003";
+  mark.textContent = "T3";
+  host.attachShadow({ mode: "closed" }).append(mark);
+  document.documentElement.append(host);
+  const remove = () => {
+    host.remove();
+    clearTimeout(timer);
+    window.removeEventListener("pagehide", remove);
+    delete globalThis.companionActivity;
+  };
+  const timer = setTimeout(remove, 22000);
+  window.addEventListener("pagehide", remove);
+  globalThis.companionActivity = { session, remove };
+}
