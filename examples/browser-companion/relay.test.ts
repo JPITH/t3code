@@ -25,6 +25,9 @@ test("the executor accepts only bounded, ordered browser operations", () => {
   ).not.toThrow();
   expect(() => validate([{ action: "snapshot", code: "test" }])).toThrow();
   expect(() => validate([{ action: "screenshot" }, { action: "click" }])).toThrow();
+  expect(() => validate([{ action: "screenshot", targetTabId: 2 }])).toThrow();
+  expect(() => validate([{ action: "screenshot", audio: true }])).toThrow();
+  expect(() => validate([{ action: "snapshot" }, { action: "screenshot" }])).not.toThrow();
   expect(() => validate(Array(9).fill({ action: "snapshot" }))).toThrow();
   expect(() =>
     validate([

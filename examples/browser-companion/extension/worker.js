@@ -1,4 +1,4 @@
-import { stepInPage } from "./page.js";
+import { markActivity, stepInPage } from "./page.js";
 
 let socket,
   heartbeat,
@@ -7,13 +7,27 @@ let socket,
   expiry,
   grant,
   running = false;
-let focusEpoch = 0;
+let pendingCapture, activityTimer;
+const activityTitle = navigator.language.startsWith("fr")
+  ? "T3 agit sur l’onglet partagé"
+  : "T3 is working on the shared tab";
 const send = (data) => {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
 };
 function badge(text) {
   chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color: "#4338ca" });
+  chrome.action.setBadgeBackgroundColor({ color: text === "▶" ? "#00684a" : "#4338ca" });
+  chrome.action.setTitle({ title: text === "▶" ? activityTitle : "Browser Companion" });
+}
+function marker(g, active) {
+  void chrome.scripting
+    .executeScript({
+      target: { tabId: g.tab },
+      func: markActivity,
+      args: [g.origin, g.session, active ? activityTitle : null],
+      injectImmediately: true,
+    })
+    .catch(() => {});
 }
 function notifyInspectors() {
   void chrome.runtime.sendMessage({ type: "inspectChanged" }).catch(() => {});
@@ -22,7 +36,12 @@ function stop() {
   const previous = grant;
   if (label) send({ type: "stop", label });
   label = grant = undefined;
-  if (previous) notifyInspectors();
+  pendingCapture?.abort();
+  clearTimeout(activityTimer);
+  if (previous) {
+    marker(previous, false);
+    notifyInspectors();
+  }
   clearTimeout(expiry);
   badge(browserId ? "ON" : "");
   if (previous)
@@ -88,7 +107,16 @@ async function share(expected, tabId, capture, expectedUrl) {
   const group = await chrome.tabs.group({ tabIds: [tab.id] });
   try {
     await chrome.tabGroups.update(group, { title: expected, color: "purple" });
-    if (label !== expected || grant) throw Error("Request expired");
+    const current = await chrome.tabs.get(tab.id);
+    if (
+      label !== expected ||
+      grant ||
+      current.groupId !== group ||
+      current.windowId !== tab.windowId ||
+      current.url !== expectedUrl ||
+      current.pendingUrl
+    )
+      throw Error("Request expired or tab changed.");
     grant = {
       tab: tab.id,
       window: tab.windowId,
@@ -124,43 +152,103 @@ async function check(g) {
     throw new StepError("Shared tab changed. Share it again.");
   return tab;
 }
-async function checkCapture(g, epoch) {
-  // captureVisibleTab targets a window. Verify the same visible document on both sides
-  // and reject even a switch away and back while the capture was in flight.
-  const [tab, win, [frame]] = await Promise.all([
-    check(g),
-    chrome.windows.get(g.window),
-    chrome.scripting.executeScript({
-      target: { tabId: g.tab },
-      func: (origin) => location.origin === origin && document.visibilityState === "visible",
-      args: [g.origin],
-    }),
-  ]);
+async function checkDocument(g, signal, expected) {
+  const tab = await check(g);
+  const [frame] = await chrome.scripting.executeScript({
+    target: { tabId: g.tab },
+    func: (origin) => location.origin === origin,
+    args: [g.origin],
+  });
   if (
+    tab.pendingUrl ||
+    signal.aborted ||
     grant !== g ||
-    epoch !== focusEpoch ||
-    !win.focused ||
-    win.state === "minimized" ||
-    !tab.active ||
     !frame?.result ||
-    !frame.documentId
+    !frame.documentId ||
+    (expected && frame.documentId !== expected)
   )
-    throw new StepError("Bring the shared tab to the foreground for screenshots.");
-  return frame.documentId;
+    throw new StepError("Shared document changed or capture canceled.");
+  return { documentId: frame.documentId, width: tab.width, height: tab.height };
+}
+
+async function captureFrame(g, controller, documentId) {
+  const { signal } = controller;
+  const url = chrome.runtime.getURL("offscreen.html");
+  let onConnect, port, frameTimeout;
+  try {
+    const connected = new Promise((resolve) => {
+      onConnect = (candidate) => {
+        if (
+          candidate.name === "screenshot" &&
+          candidate.sender?.url === url &&
+          !candidate.sender.tab
+        )
+          resolve(candidate);
+      };
+      chrome.runtime.onConnect.addListener(onConnect);
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+    });
+    await chrome.offscreen.createDocument({
+      url,
+      reasons: ["USER_MEDIA"],
+      justification: "Take one authorized screenshot of the shared tab without audio.",
+    });
+    port = await connected;
+    await checkDocument(g, signal, documentId);
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: g.tab });
+    if (!streamId) throw new StepError("No capture permission for the shared tab.");
+    const { width, height } = await checkDocument(g, signal, documentId);
+    return await new Promise((resolve) => {
+      port.onMessage.addListener(resolve);
+      port.onDisconnect.addListener(() => resolve(null));
+      signal.addEventListener("abort", () => resolve(null), { once: true });
+      // Chromium can focus the source after one second. Tear down stalled streams early.
+      frameTimeout = setTimeout(() => controller.abort(), 500);
+      port.postMessage({ streamId, width, height });
+    });
+  } finally {
+    clearTimeout(frameTimeout);
+    chrome.runtime.onConnect.removeListener(onConnect);
+    port?.disconnect();
+    await chrome.offscreen.closeDocument().catch(() => {});
+  }
+}
+
+async function screenshot(g) {
+  if (!g.capture) throw new StepError("Screenshots not granted");
+  const controller = new AbortController();
+  pendingCapture = controller;
+  const { signal } = controller;
+  const timeout = setTimeout(() => controller.abort(), 10000);
+  try {
+    const { documentId } = await checkDocument(g, signal);
+    const image = await captureFrame(g, controller, documentId);
+    await checkDocument(g, signal, documentId);
+    if (!image?.startsWith("data:image/jpeg;base64,"))
+      throw new StepError("Could not read the shared tab video frame in time.");
+    if (image.length > 4000000) throw new StepError("Image too large");
+    return image;
+  } catch (error) {
+    if (error instanceof StepError) throw error;
+    throw new StepError(
+      "Tab capture unavailable. Reopen the extension on the shared tab and retry.",
+    );
+  } finally {
+    clearTimeout(timeout);
+    pendingCapture = undefined;
+  }
 }
 async function run(msg, g) {
   running = true;
+  clearTimeout(activityTimer);
+  badge("▶");
+  marker(g, true);
   const results = [];
   let image;
   try {
     for (const step of msg.steps) {
       if (step.action === "screenshot") {
-        if (!g.capture) throw new StepError("Screenshots not granted");
-        const epoch = focusEpoch;
-        const documentId = await checkCapture(g, epoch);
-        image = await chrome.tabs.captureVisibleTab(g.window, { format: "jpeg", quality: 75 });
-        if ((await checkCapture(g, epoch)) !== documentId || image.length > 4000000)
-          throw new StepError("Tab changed or image too large");
+        image = await screenshot(g);
       } else {
         await check(g);
         const [injection] = await chrome.scripting.executeScript({
@@ -190,14 +278,14 @@ async function run(msg, g) {
       });
   } finally {
     running = false;
+    if (grant === g) {
+      activityTimer = setTimeout(() => {
+        badge("●");
+        marker(g, false);
+      }, 1500);
+    }
   }
 }
-chrome.windows.onFocusChanged.addListener(() => {
-  focusEpoch++;
-});
-chrome.tabs.onActivated.addListener(() => {
-  focusEpoch++;
-});
 chrome.tabs.onRemoved.addListener((id) => {
   if (id === grant?.tab) stop();
 });
@@ -205,6 +293,7 @@ chrome.tabs.onDetached.addListener((id) => {
   if (id === grant?.tab) stop();
 });
 chrome.tabs.onUpdated.addListener((id, changes, tab) => {
+  if (id === grant?.tab && (changes.status === "loading" || changes.url)) pendingCapture?.abort();
   if (
     id === grant?.tab &&
     (tab.groupId !== grant.group || !tab.url || new URL(tab.url).origin !== grant.origin)

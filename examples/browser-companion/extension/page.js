@@ -153,3 +153,34 @@ export function stepInPage(step, origin, session) {
   }
   return { error: "Unsupported control" };
 }
+
+// Isolated world only. Keep page text, layout, pointer targets and keyboard focus intact.
+export function markActivity(origin, session, title) {
+  if (location.origin !== origin) return;
+  const previous = globalThis.companionActivity;
+  if (!title && previous?.session !== session) return;
+  previous?.remove();
+  if (!title) return;
+  const host = document.createElement("div");
+  host.style.cssText =
+    "all:initial!important;position:fixed!important;top:8px!important;right:12px!important;" +
+    "z-index:2147483647!important;pointer-events:none!important;user-select:none!important";
+  const mark = document.createElement("span");
+  mark.setAttribute("role", "status");
+  mark.setAttribute("aria-label", title);
+  mark.style.cssText =
+    "display:block;background:#5740c9;color:white;font:700 14px/24px system-ui;" +
+    "border-radius:8px;padding:0 7px;box-shadow:0 0 0 1px #fff,0 2px 6px #0003";
+  mark.textContent = "T3";
+  host.attachShadow({ mode: "closed" }).append(mark);
+  document.documentElement.append(host);
+  const remove = () => {
+    host.remove();
+    clearTimeout(timer);
+    window.removeEventListener("pagehide", remove);
+    delete globalThis.companionActivity;
+  };
+  const timer = setTimeout(remove, 22000);
+  window.addEventListener("pagehide", remove);
+  globalThis.companionActivity = { session, remove };
+}

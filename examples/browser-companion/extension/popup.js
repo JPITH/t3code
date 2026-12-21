@@ -3,7 +3,10 @@ const french = navigator.language.startsWith("fr");
 const tr = (en, fr) => (french ? fr : en);
 document.documentElement.lang = french ? "fr" : "en";
 el("disconnect").title = el("disconnect").ariaLabel = tr("Disconnect", "Déconnexion");
-el("capture").textContent = tr("Allow screenshots", "Autoriser les captures");
+el("capture").textContent = tr(
+  "Allow screenshots even in the background",
+  "Autoriser les captures même en arrière-plan",
+);
 el("capture").onclick = () => {
   el("capture").ariaChecked = String(el("capture").ariaChecked !== "true");
 };
@@ -52,7 +55,10 @@ async function refresh(action = "state", args = {}) {
         : tr("Choose an ungrouped web tab", "Choisis un onglet web hors groupe"));
     el("info").textContent = s.origin
       ? s.capture
-        ? tr("Screenshots only in the foreground", "Captures au premier plan uniquement")
+        ? tr(
+            "Screenshots on, including in the background",
+            "Captures activées, même en arrière-plan",
+          )
         : tr("Screenshots off", "Captures désactivées")
       : tr(
           "Check the code in T3. The agent can inspect controls and network timing, click and type in the background.",

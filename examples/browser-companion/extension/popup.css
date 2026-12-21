@@ -102,6 +102,7 @@ button:hover {
   filter: brightness(1.13);
 }
 #capture {
+  text-align: start;
   margin-top: 6px;
   background: none;
   color: inherit;
@@ -109,6 +110,7 @@ button:hover {
   padding: 0;
 }
 #capture:before {
+  flex-shrink: 0;
   content: "";
   width: 15px;
   height: 15px;
