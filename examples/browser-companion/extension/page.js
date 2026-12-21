@@ -81,13 +81,29 @@ export function stepInPage(step, origin, session) {
     node.matches("button,a[href],[role=button]") &&
     !node.matches("input,textarea,select")
   ) {
+    const baseTarget = document.querySelector("base[target]")?.target || "_self";
+    const allowed = (url, target) => {
+      const destination = new URL(url, location.href);
+      return (
+        destination.origin === origin &&
+        ["http:", "https:"].includes(destination.protocol) &&
+        (target || baseTarget).toLowerCase() === "_self"
+      );
+    };
+    const link = node.closest("a[href]");
     if (
-      node instanceof HTMLAnchorElement &&
-      (node.origin !== origin ||
-        !["http:", "https:"].includes(node.protocol) ||
-        (node.target && node.target !== "_self"))
+      link &&
+      (!(link instanceof HTMLAnchorElement) ||
+        link.hasAttribute("download") ||
+        !allowed(link.href, link.target))
     )
       return { error: "Link leaves the shared tab or site" };
+    const button = node.closest("button");
+    if (button?.form && button.type === "submit") {
+      const url = button.hasAttribute("formaction") ? button.formAction : button.form.action;
+      const target = button.getAttribute("formtarget") ?? button.form.getAttribute("target");
+      if (!allowed(url, target)) return { error: "Form leaves the shared tab or site" };
+    }
     node.click();
     return { clicked: true };
   }

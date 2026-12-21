@@ -99,9 +99,10 @@ async function share(expected, tabId, capture, expectedUrl) {
   }
 }
 async function check(g) {
-  const tab = await chrome.tabs.get(g.tab);
+  const [tab, win] = await Promise.all([chrome.tabs.get(g.tab), chrome.windows.get(g.window)]);
   if (
     grant !== g ||
+    !win.focused ||
     !tab.active ||
     tab.windowId !== g.window ||
     tab.groupId !== g.group ||
@@ -116,10 +117,11 @@ async function run(msg, g) {
   let image;
   try {
     for (const step of msg.steps) {
+      const epoch = focusEpoch;
       await check(g);
+      if (epoch !== focusEpoch) throw Error("Focus changed");
       if (step.action === "screenshot") {
         if (!g.capture) throw Error("Screenshots not granted");
-        const epoch = focusEpoch;
         image = await chrome.tabs.captureVisibleTab(g.window, { format: "jpeg", quality: 75 });
         await check(g);
         if (epoch !== focusEpoch || image.length > 4000000)
@@ -149,6 +151,9 @@ async function run(msg, g) {
     running = false;
   }
 }
+chrome.windows.onFocusChanged.addListener(() => {
+  focusEpoch++;
+});
 chrome.tabs.onActivated.addListener(() => {
   focusEpoch++;
 });

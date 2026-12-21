@@ -8,14 +8,17 @@ el("capture").onclick = () => {
   el("capture").ariaChecked = String(el("capture").ariaChecked !== "true");
 };
 let previous = "",
-  busy = false;
+  busy = false,
+  revision = 0;
 async function refresh(action = "state", args = {}) {
-  if (busy) return;
+  if (busy && action === "state") return;
+  const current = ++revision;
   busy = true;
   try {
     const s = await chrome.runtime.sendMessage({ action, ...args });
     if (s.error) throw Error(s.error);
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (current !== revision) return;
     const key = JSON.stringify([s, tab?.id, tab?.url, tab?.groupId]);
     if (key === previous && action === "state") return;
     if (previous && !s.connected && action === "state")
@@ -72,9 +75,9 @@ async function refresh(action = "state", args = {}) {
         capture: el("capture").ariaChecked === "true",
       });
   } catch (error) {
-    el("error").textContent = error.message;
+    if (current === revision) el("error").textContent = error.message;
   } finally {
-    busy = false;
+    if (current === revision) busy = false;
   }
 }
 el("disconnect").onclick = () => refresh("disconnect");
