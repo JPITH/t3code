@@ -1,0 +1,125 @@
+:root {
+  color-scheme: light dark;
+  --accent: light-dark(#5541cc, #c4b8ff);
+  --muted: light-dark(#535967, #b8bac5);
+  --soft: light-dark(#edebfb, #2b2640);
+}
+body {
+  margin: 0;
+  width: 344px;
+  background: light-dark(#fff, #17171d);
+  color: light-dark(#191928, #f7f6ff);
+  font: 14px/1.45 system-ui;
+}
+header,
+[role="status"],
+#capture {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header {
+  height: 56px;
+  padding: 0 12px 0 20px;
+  border-bottom: 1px solid var(--soft);
+  font-size: 16px;
+}
+svg {
+  width: 22px;
+  display: block;
+  color: var(--accent);
+}
+main {
+  padding: 18px 20px 20px;
+}
+[role="status"] {
+  color: var(--muted);
+}
+i {
+  display: block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #90909a;
+}
+.online i {
+  background: #159565;
+}
+code {
+  margin-left: auto;
+  font-size: 13px;
+}
+h1 {
+  font-size: 19px;
+  letter-spacing: -0.4px;
+  margin: 17px 0 6px;
+}
+#site {
+  overflow-wrap: anywhere;
+  font-weight: 600;
+  color: var(--accent);
+}
+p {
+  color: var(--muted);
+  margin: 10px 0 0;
+}
+p:empty,
+[hidden] {
+  display: none;
+}
+#error {
+  color: light-dark(#ab2732, #ffaaa9);
+}
+button {
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  border-radius: 12px;
+  min-height: 44px;
+}
+#primary {
+  background: #5740c9;
+  color: white;
+  width: 100%;
+  margin-top: 16px;
+}
+#primary:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.sharing #primary {
+  background: light-dark(#ffe8e8, #45232e);
+  color: light-dark(#a52035, #ffbbcb);
+}
+#disconnect {
+  background: none;
+  margin-left: auto;
+  min-width: 44px;
+  padding: 11px;
+}
+button:hover {
+  filter: brightness(1.13);
+}
+#capture {
+  margin-top: 6px;
+  background: none;
+  color: inherit;
+  font-weight: 400;
+  padding: 0;
+}
+#capture:before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  background: white;
+  border-radius: 14px;
+  border: 3px solid #737484;
+  border-right-width: 18px;
+}
+
+#capture[aria-checked="true"]:before {
+  border-color: #5740c9;
+  border-left-width: 18px;
+  border-right-width: 3px;
+}

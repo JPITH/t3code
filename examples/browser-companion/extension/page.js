@@ -1,0 +1,95 @@
+// Serialized by chrome.scripting into the top frame's isolated world. No page-supplied code.
+export function stepInPage(step, origin, session) {
+  if (location.origin !== origin || document.visibilityState !== "visible")
+    return { error: "Inactive or changed page" };
+  const visible = (node) => {
+    const rect = node.getBoundingClientRect();
+    if (
+      !rect.width ||
+      !rect.height ||
+      rect.bottom <= 0 ||
+      rect.top >= innerHeight ||
+      rect.left >= innerWidth ||
+      rect.right <= 0 ||
+      node.closest("[inert],[aria-hidden=true]")
+    )
+      return false;
+    const x = (Math.max(rect.left, 0) + Math.min(rect.right, innerWidth)) / 2;
+    const y = (Math.max(rect.top, 0) + Math.min(rect.bottom, innerHeight)) / 2;
+    return node.contains(document.elementFromPoint(x, y));
+  };
+  const editable = (node) =>
+    node instanceof HTMLInputElement &&
+    ["text", "search"].includes(node.type) &&
+    !node.readOnly &&
+    (!node.autocomplete || node.autocomplete === "off") &&
+    !/password|secret|token|otp|credit|card|iban|pin|passcode/i.test(
+      [node.name, node.id, node.placeholder, node.ariaLabel].join(" "),
+    );
+  const label = (node) =>
+    (
+      node.ariaLabel ||
+      node.labels?.[0]?.innerText ||
+      node.innerText ||
+      node.placeholder ||
+      node.title ||
+      ""
+    )
+      .trim()
+      .slice(0, 100);
+  if (step.action === "snapshot") {
+    const refs = new Map();
+    globalThis.companion = { session, refs };
+    const items = [];
+    for (const node of document.querySelectorAll(
+      "button,a[href],input,[role=button],select,textarea",
+    )) {
+      if (!visible(node) || node.matches(":disabled,[aria-disabled=true]")) continue;
+      if ((node instanceof HTMLInputElement && !editable(node)) || node.matches("select,textarea"))
+        continue;
+      const ref = crypto.randomUUID();
+      refs.set(ref, { node, label: label(node) });
+      items.push({ ref, label: label(node), type: editable(node) ? "text" : node.localName });
+      if (items.length === 60) break;
+    }
+    return { origin, title: document.title.slice(0, 120), items };
+  }
+  if (step.action === "scroll") {
+    window.scrollBy({
+      top: innerHeight * (step.direction === "up" ? -0.8 : 0.8),
+      behavior: "instant",
+    });
+    return { scrolled: true };
+  }
+  const state = globalThis.companion;
+  const entry = state?.session === session && state.refs.get(step.ref);
+  const node = entry?.node;
+  if (
+    !node?.isConnected ||
+    !visible(node) ||
+    label(node) !== entry.label ||
+    node.matches(":disabled,[aria-disabled=true]")
+  )
+    return { error: "Stale reference. Take another snapshot." };
+  if (step.action === "fill" && editable(node)) {
+    node.value = step.text;
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+    return { filled: true };
+  }
+  if (
+    step.action === "click" &&
+    node.matches("button,a[href],[role=button]") &&
+    !node.matches("input,textarea,select")
+  ) {
+    if (
+      node instanceof HTMLAnchorElement &&
+      (node.origin !== origin ||
+        !["http:", "https:"].includes(node.protocol) ||
+        (node.target && node.target !== "_self"))
+    )
+      return { error: "Link leaves the shared tab or site" };
+    node.click();
+    return { clicked: true };
+  }
+  return { error: "Unsupported control" };
+}

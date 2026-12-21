@@ -1,0 +1,82 @@
+const el = (id) => document.getElementById(id);
+const french = navigator.language.startsWith("fr");
+const tr = (en, fr) => (french ? fr : en);
+document.documentElement.lang = french ? "fr" : "en";
+el("disconnect").title = el("disconnect").ariaLabel = tr("Disconnect", "Déconnexion");
+el("capture").textContent = tr("Allow screenshots", "Autoriser les captures");
+el("capture").onclick = () => {
+  el("capture").ariaChecked = String(el("capture").ariaChecked !== "true");
+};
+let previous = "",
+  busy = false;
+async function refresh(action = "state", args = {}) {
+  if (busy) return;
+  busy = true;
+  try {
+    const s = await chrome.runtime.sendMessage({ action, ...args });
+    if (s.error) throw Error(s.error);
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const key = JSON.stringify([s, tab?.id, tab?.url, tab?.groupId]);
+    if (key === previous && action === "state") return;
+    if (previous && !s.connected && action === "state")
+      el("error").textContent = tr(
+        "Relay unavailable. Check your local connection.",
+        "Relais indisponible. Vérifie la connexion locale.",
+      );
+    else el("error").textContent = "";
+    previous = key;
+    const allowed = /^https?:\/\//.test(tab?.url) && tab.groupId === -1 && !tab.incognito;
+    document.body.classList.toggle("online", !!s.browserId);
+    document.body.classList.toggle("sharing", !!s.origin);
+    el("disconnect").hidden = !s.connected;
+    el("status").textContent = s.origin
+      ? tr("Sharing for up to 10 min", "Partage · 10 min max")
+      : s.label
+        ? tr("Sharing requested", "Accès demandé")
+        : s.browserId
+          ? tr("Connected · No tab shared", "Connecté · Aucun partage")
+          : s.connected
+            ? tr("Connecting…", "Connexion…")
+            : tr("Disconnected", "Déconnecté");
+    el("id").textContent = s.browserId?.slice(0, 8) ?? "";
+    el("request").hidden = !s.label;
+    el("group").textContent = s.label ?? "";
+    el("site").textContent =
+      s.origin ||
+      (allowed
+        ? new URL(tab.url).origin
+        : tr("Choose an ungrouped web tab", "Choisis un onglet web hors groupe"));
+    el("info").textContent = s.origin
+      ? s.capture
+        ? tr("Screenshots allowed", "Captures autorisées")
+        : tr("Screenshots off", "Captures désactivées")
+      : tr(
+          "Check the group code in T3. The agent can read controls, click and type on this site.",
+          "Vérifie le code du groupe dans T3. L’agent pourra lire les commandes, cliquer et saisir du texte sur ce site.",
+        );
+    el("capture").hidden = !!s.origin || !allowed;
+    el("capture").ariaChecked = "false";
+    const main = el("primary");
+    main.hidden = !!s.browserId && !s.label;
+    main.disabled = (!!s.connected && !s.browserId) || (!!s.label && !s.origin && !allowed);
+    main.textContent = s.origin
+      ? tr("Stop sharing", "Arrêter le partage")
+      : s.label
+        ? tr("Share this tab", "Partager cet onglet")
+        : tr("Connect to T3 Code", "Connecter à T3 Code");
+    main.onclick = () =>
+      refresh(s.origin ? "stop" : s.label ? "share" : "connect", {
+        tab: tab.id,
+        url: tab.url,
+        label: s.label,
+        capture: el("capture").ariaChecked === "true",
+      });
+  } catch (error) {
+    el("error").textContent = error.message;
+  } finally {
+    busy = false;
+  }
+}
+el("disconnect").onclick = () => refresh("disconnect");
+void refresh();
+setInterval(() => refresh(), 500);
