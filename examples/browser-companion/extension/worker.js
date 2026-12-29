@@ -19,6 +19,17 @@ let socket,
   log = [];
 const send = (message) => link?.send(message);
 const quiet = () => {};
+function browserName() {
+  if (navigator.brave) return "Brave";
+  const brands = (navigator.userAgentData?.brands ?? []).map((b) => b.brand).join(" ");
+  const found = [
+    [/Edge|Edg\//, "Edge"],
+    [/Opera|OPR\//, "Opera"],
+    [/Vivaldi/, "Vivaldi"],
+    [/Google Chrome/, "Chrome"],
+  ].find(([pattern]) => pattern.test(brands + " " + navigator.userAgent));
+  return found?.[1] ?? "Chromium";
+}
 function badge() {
   const busy = [...tabs.values()].some((g) => g.busy);
   const text = paused
@@ -336,7 +347,7 @@ function connect() {
         type: "hello",
         id,
         nonce,
-        name: navigator.brave ? "Brave" : navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
+        name: browserName(),
         ...(pair ? { secret } : {}),
       }),
     );

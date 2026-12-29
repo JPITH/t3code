@@ -158,10 +158,39 @@ test("private socket, mutual authentication, replay rejection and connection iso
     expect(lstatSync(dir).mode & 0o777).toBe(0o700);
     expect(lstatSync(join(dir, "pair.json")).mode & 0o777).toBe(0o600);
     expect(lstatSync(join(dir, "agent.sock")).mode & 0o077).toBe(0);
-    const fake = await connectWs();
-    const closed = once(fake, "close");
-    fake.send(JSON.stringify({ ...hello, id: random(), secret: random() }));
-    await closed;
+    // Neither an unknown identity without a key nor a known identity with another key can join.
+    for (const claim of [{ id: random() }, { secret: random() }]) {
+      const fake = await connectWs();
+      const closed = once(fake, "close");
+      fake.send(JSON.stringify({ ...hello, ...claim }));
+      await closed;
+    }
+    // A second Chromium browser pairs with its own key and stays isolated from the first.
+    const id2 = random(),
+      secret2 = random(),
+      key2 = await keyFor(secret2),
+      nonce2 = random();
+    const other = await connectWs();
+    const challenge2 = message(other);
+    other.send(
+      JSON.stringify({ type: "hello", id: id2, nonce: nonce2, name: "Edge", secret: secret2 }),
+    );
+    const transcript2 = [id2, nonce2, (await challenge2).challenge, origin];
+    const link2 = channel(other, key2, transcript2, "browser");
+    const ready2 = message(other);
+    other.send(
+      JSON.stringify({
+        type: "auth",
+        paused: false,
+        mac: await proof(key2, transcript2, ["browser", false]),
+      }),
+    );
+    expect(await link2.read(await ready2)).toEqual({ type: "ready" });
+    const listed = await alice("browser_list");
+    expect(listed.map((b: { name: string; connected: boolean }) => [b.name, b.connected])).toEqual([
+      ["Brave", true],
+      ["Edge", true],
+    ]);
     const replay = await connectWs(),
       second = message(replay);
     replay.send(JSON.stringify(hello));
@@ -175,7 +204,14 @@ test("private socket, mutual authentication, replay rejection and connection iso
     const { group } = await link.read(await requested);
     const batch = { ...args, tab: 9, steps: [{ action: "snapshot" }] };
     expect((await alice("browser_run", batch)).error).toBeDefined();
+    // The other browser can neither grant tabs to this task nor receive its commands.
+    await link2.send({ type: "tabs", group, tabs: [9] });
+    const pong2 = message(other);
+    await link2.send({ type: "ping" });
+    await link2.read(await pong2);
+    expect((await alice("browser_run", batch)).error).toBeDefined();
     await link.send({ type: "tabs", group, tabs: [9] });
+    expect((await alice("browser_run", { ...batch, browser: id2 })).error).toBeDefined();
     const pong = message(ws);
     await link.send({ type: "ping" });
     await link.read(await pong);
@@ -186,6 +222,13 @@ test("private socket, mutual authentication, replay rejection and connection iso
     expect((await bob("browser_release", args)).error).toBeDefined();
     await link.send({ type: "result", id: call.id, group, result: { results: [] } });
     expect(await run).toEqual({ results: [] });
+    // Revoking one browser keeps the other connected and its task alive.
+    const gone = once(other, "close");
+    await link2.send({ type: "revoke" });
+    await gone;
+    const left = await alice("browser_list");
+    expect(left.length).toBe(1);
+    expect(left[0].tasks.length).toBe(1);
     await alice("browser_release", args);
     expect((await alice("browser_run", batch)).error).toBeDefined();
     ws.close();

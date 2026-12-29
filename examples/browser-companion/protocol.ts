@@ -85,7 +85,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
   };
 }
 export const tools = [
-  tool("browser_list", "List browser status, last contact and only your tasks and tab IDs."),
+  tool("browser_list", "List every authorized Chromium browser (Brave, Chrome, Edge, Opera, Vivaldi), its status, last contact and only your tasks and tab IDs. Use the browser the user named, otherwise the first connected one."),
   tool(
     "browser_open",
     "Start a new background tab group for a task. Use its returned tab with browser_run.",

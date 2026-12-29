@@ -71,6 +71,7 @@ try {
       "--user-data-dir=" + join(home, "profile"),
       "--remote-debugging-port=0",
       "--no-sandbox", // Local fixture pages only.
+      "--password-store=basic", // A missing keyring blocks the first connection for 25 s.
       "--no-first-run",
       "--disable-extensions-except=" + extension,
       "--load-extension=" + extension,
