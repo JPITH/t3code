@@ -39,7 +39,7 @@ const fields = {
   select: { ref, text },
   type: { text },
   key: { key: { type: "string", maxLength: 32 }, confirm },
-  scroll: { direction: { type: "string", enum: ["up", "down"] } },
+  scroll: { direction: { type: "string", enum: ["up", "down"] }, ref },
   drag: { x: pixel, y: pixel, toX: pixel, toY: pixel, confirm },
   wait: { text, ms: { type: "integer", minimum: 1, maximum: 10000 } },
   screenshot: {},
@@ -66,7 +66,7 @@ const step = {
           k !== "confirm" &&
           properties !== pointer &&
           action !== "wait" &&
-          !(action === "upload" && k === "ref"),
+          !((action === "upload" || action === "scroll") && k === "ref"),
       ),
     ],
     ...(properties === pointer
@@ -102,7 +102,7 @@ export const tools = [
   ),
   tool(
     "browser_run",
-    "Run 1–8 ordered steps in an owned tab, 30 s total. Snapshot for refs and text including frames. Click by ref or CSS pixels from the latest screenshot (last step only). Use fill or select with exact native option label, click for ARIA menus. Type targets focused fields. Key supports navigation, Enter and Ctrl+A/Z/Y. Wait for text or 1–10000 ms. Upload with the ref of a file field (often hidden), or without ref after clicking the site's own upload button. Only send a file the user asked for. A transferring result means nothing ran: repeat the call. Files the page downloads reach the server by themselves and are listed in downloads with their server path. Never handle credentials, cards or one-time codes. Before paying, buying, deleting, transferring or other consequential actions obtain explicit user approval and set confirm:true. Filters are heuristic. Check state after errors before retrying.",
+    "Run 1–8 ordered steps in an owned tab, 30 s total. Snapshot for refs and text including frames. Click by ref or CSS pixels from the latest screenshot (last step only). Use fill or select with exact native option label, click for ARIA menus. Scroll moves the page or open menu; add the ref of any item inside a list to scroll that list. Type targets focused fields. Key supports navigation, Enter and Ctrl+A/Z/Y. Wait for text or 1–10000 ms. Upload with the ref of a file field (often hidden), or without ref after clicking the site's own upload button. Only send a file the user asked for. A transferring result means nothing ran: repeat the call. Files the page downloads reach the server by themselves and are listed in downloads with their server path. Never handle credentials, cards or one-time codes. Before paying, buying, deleting, transferring or other consequential actions obtain explicit user approval and set confirm:true. Filters are heuristic. Check state after errors before retrying.",
     { browser, task, tab, steps: { type: "array", minItems: 1, maxItems: 8, items: step } },
   ),
   tool(
@@ -134,7 +134,7 @@ export function validate(steps: unknown): void {
       )
         continue;
       if (s.action === "wait" && value === undefined) continue;
-      if (s.action === "upload" && k === "ref" && value === undefined) continue;
+      if (["upload", "scroll"].includes(s.action) && k === "ref" && value === undefined) continue;
       if (k === "ref" && typeof value === "string" && /^[a-f0-9-]{36}$/.test(value)) continue;
       if (k === "url" && typeof value === "string" && value.length <= 4096 && webURL(value))
         continue;

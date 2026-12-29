@@ -236,6 +236,12 @@ try {
   assert.equal((await step("click", ref("Clavier"))).expanded, true);
   for (const name of ["Tester", "Choix 0", "Frame control"])
     assert.deepEqual(await step("click", ref(name)), { clicked: true });
+  for (const direction of ["down", "up"])
+    assert.deepEqual(await step("scroll", { direction, ...ref("Choix 0") }), {
+      scrolled: true,
+      container: true,
+    });
+  assert.match(await step("scroll", { direction: "down", ...ref("Mode") }), /not in a scrollable list/);
   assert.equal((await step("scroll", { direction: "down" })).container, true);
   const tab = ctx.pages().find((p) => p.url() === origin + "/");
   assert.equal(await tab.locator("[aria-haspopup]").getAttribute("data-n"), "1");

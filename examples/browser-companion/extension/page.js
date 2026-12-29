@@ -264,7 +264,17 @@ export function stepInPage(step, origin, session) {
       .find(visible);
     const pool = popup ? [popup, ...find(popup, "*")] : [];
     let target = pool.find(canScroll);
-    if (
+    if (step.ref) {
+      const held = globalThis.companion?.session === session && globalThis.companion.refs.get(step.ref);
+      let el = held?.node;
+      if (!el?.isConnected) return { error: "Stale reference. Take another snapshot." };
+      const scrollable = (el) =>
+        el.scrollHeight > el.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(el).overflowY);
+      while (el && !scrollable(el)) el = el.parentElement || el.getRootNode().host;
+      if (!el || el === document.documentElement || el === document.body)
+        return { error: "This item is not in a scrollable list. Scroll without ref." };
+      target = el;
+    } else if (
       !popup &&
       !canScroll(document.scrollingElement || document.documentElement) &&
       document.documentElement.scrollHeight <= innerHeight + 1
