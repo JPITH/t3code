@@ -17,11 +17,19 @@ $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.e
 
 function Get-CompanionConfig {
     $settings = Get-Content -Raw -LiteralPath $config -Encoding UTF8 | ConvertFrom-Json
-    if ($settings.destination -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
+    if ($settings.bridge) {
+        # A key locked to a forced command cannot forward ports. Supervise a local bridge instead.
+        foreach ($path in $settings.runtime, $settings.bridge) {
+            if (-not $path -or -not [IO.Path]::IsPathRooted($path) -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {
+                throw 'Set runtime and bridge to existing absolute paths.'
+            }
+        }
+    }
+    elseif ($settings.destination -notmatch '^[a-zA-Z0-9_][a-zA-Z0-9._-]*@[a-zA-Z0-9][a-zA-Z0-9.-]*$') {
         throw 'Set destination to user@host in the local config.'
     }
     if (-not (Test-Path -LiteralPath $ssh -PathType Leaf)) { throw 'Install Windows OpenSSH Client.' }
-    if (-not [IO.Path]::IsPathRooted($settings.key) -or -not (Test-Path -LiteralPath $settings.key -PathType Leaf)) {
+    if (-not $settings.bridge -and (-not [IO.Path]::IsPathRooted($settings.key) -or -not (Test-Path -LiteralPath $settings.key -PathType Leaf))) {
         throw 'Set key to an existing absolute private key path.'
     }
     if ($settings.knownHosts -and (-not [IO.Path]::IsPathRooted($settings.knownHosts) -or
@@ -88,9 +96,12 @@ switch ($Action) {
             $settings = Get-CompanionConfig
             $started = [DateTime]::UtcNow
             $hosts = if ($settings.knownHosts) { @('-o', "UserKnownHostsFile=$($settings.knownHosts)") } else { @() }
-            & $ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes `
-                -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 @hosts `
-                -i $settings.key -L '127.0.0.1:18761:127.0.0.1:18761' $settings.destination
+            if ($settings.bridge) { & $settings.runtime $settings.bridge }
+            else {
+                & $ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes `
+                    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 @hosts `
+                    -i $settings.key -L '127.0.0.1:18761:127.0.0.1:18761' $settings.destination
+            }
             if (([DateTime]::UtcNow - $started).TotalSeconds -gt 60) { $delay = 2 }
             Start-Sleep -Seconds $delay
             $delay = [Math]::Min(30, 2 * $delay)

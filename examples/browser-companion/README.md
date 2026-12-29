@@ -23,6 +23,8 @@ On Windows, use either the foreground tunnel or the optional scheduled task. Sto
 | ------------- | ----------------------------------------------------------------------------------------------------- |
 | `destination` | SSH destination in user@host form                                                                     |
 | `key`         | Absolute private key path. Use forward slashes in JSON. The key must work with OpenSSH in batch mode. |
+| `bridge`      | Optional absolute path to a local bridge script, for a key locked to a forced command. Replaces `key`. |
+| `runtime`     | Absolute path to the Node or Bun executable that runs `bridge`                                         |
 | `brave`       | Absolute path to brave.exe, only for the optional Brave task                                          |
 | `knownHosts`  | Optional absolute path, without spaces, to a known_hosts file holding the verified server key          |
 
