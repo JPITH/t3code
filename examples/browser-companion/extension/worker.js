@@ -22,7 +22,7 @@ const send = (message) => link?.send(message);
 const quiet = () => {};
 transfers.setup({
   send: (message) => send(message),
-  online: () => ready,
+  online: () => ready && !!identity,
   changed: () => badge(),
   initialized: () => initialized,
 });
@@ -159,7 +159,8 @@ async function own(t, tab, url, starting = false) {
     allowed: permit,
     downloading(url) {
       record(t, "download", g.origin);
-      const known = (address) => verified.has(new URL(address).origin) || allowed(t, address);
+      const known = (address) =>
+        !!identity && (verified.has(new URL(address).origin) || allowed(t, address));
       void transfers.adopt(url, { group: t.group, keep: t.shared, allowed: known }).catch(quiet);
     },
     verified,
@@ -475,7 +476,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.contextMenus.onClicked.addListener(async (info) => {
   await initialized;
   if (!identity) return chrome.action.openPopup?.().catch(quiet);
-  const url = { link: info.linkUrl, media: info.srcUrl, page: info.pageUrl }[info.menuItemId];
+  const url = { link: info.linkUrl, media: info.srcUrl, page: info.frameUrl || info.pageUrl }[info.menuItemId];
   await transfers.sendLink(url).catch(quiet);
 });
 chrome.runtime.onStartup.addListener(wake);

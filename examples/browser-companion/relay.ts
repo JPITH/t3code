@@ -361,16 +361,7 @@ async function receive(peer: Peer, raw: string) {
   }
   if (msg.type === "chunk")
     return b.link!.send({ type: "file", id: msg.id, ...append(id, msg.id, msg) });
-  if (t?.browser !== id) return;
-  if (msg.type === "staged") {
-    const s = [...t.stages.values()].find((s) => s.id === msg.id);
-    if (!s) return;
-    if (msg.error) s.error = String(msg.error);
-    else if (Number.isSafeInteger(msg.offset)) s.acked = msg.offset;
-    s.done = !msg.error && msg.done === true;
-    s.wake?.();
-    return;
-  }
+  // A download can outlive its task, and its address still needs a check.
   if (msg.type === "resolve") {
     const host = msg.host;
     if (
@@ -383,9 +374,19 @@ async function receive(peer: Peer, raw: string) {
       .then((records) => records.length > 0 && records.every((r) => publicAddress(r.address)))
       .catch(() => false)
       .then((allowed) => {
-        if (active.get(id) === peer && tasks.get(msg.group) === t)
+        if (active.get(id) === peer)
           void b.link!.send({ type: "resolved", id: msg.id, allowed });
       });
+    return;
+  }
+  if (t?.browser !== id) return;
+  if (msg.type === "staged") {
+    const s = [...t.stages.values()].find((s) => s.id === msg.id);
+    if (!s) return;
+    if (msg.error) s.error = String(msg.error);
+    else if (Number.isSafeInteger(msg.offset)) s.acked = msg.offset;
+    s.done = !msg.error && msg.done === true;
+    s.wake?.();
     return;
   }
   if (msg.type === "stop") release(msg.group, "Stopped by user", false);

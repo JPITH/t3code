@@ -25,6 +25,11 @@ const problem = (error) =>
       "Refusé par le site. Télécharge-le toi-même, puis envoie-le d’ici.",
     ],
     [/USER_CANCELED/, "Canceled", "Annulé"],
+    [
+      /by hand/,
+      "Not sent, in doubt. Use the arrow on your download.",
+      "Non envoyé, dans le doute. Utilise la flèche du téléchargement.",
+    ],
     [/Interrupted/, "Interrupted. Try again.", "Interrompu. Réessaie."],
     [/larger than/, "Over 500 MB", "Plus de 500 Mo"],
     [/folder full/, "Received files folder full", "Dossier des fichiers reçus plein (10 Go)"],
@@ -130,7 +135,7 @@ async function refresh(action = "state", args = {}) {
         state.className = f.state ?? "";
         body.append(name, state);
         row.append(body);
-        if (f.download !== undefined && (!f.state || f.state === "error")) {
+        if (f.sendable) {
           const send = document.createElement("button");
           send.className = "send";
           send.title = tr("Send to server", "Envoyer au serveur");

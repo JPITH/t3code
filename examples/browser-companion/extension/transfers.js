@@ -5,10 +5,13 @@ const maxFile = 500 * 1024 * 1024;
 const chunkSize = 768 * 1024;
 const jobs = new Map();
 const adopting = new Map();
+// When this worker saw each download start, on the same clock as the tab events.
+const created = new Map();
 const active = ["checking", "download", "queued", "sending"];
 const waiting = new Map();
 const quiet = () => {};
 let hooks,
+  epoch = 0,
   sending = false,
   flash = "",
   timer;
@@ -82,6 +85,7 @@ export const list = (match = () => true) =>
   }));
 // Revoking the server ends every transfer. A later pairing never inherits one.
 export function clear() {
+  epoch++;
   for (const job of jobs.values()) job.tries = Infinity;
   jobs.clear();
   interrupt();
@@ -94,9 +98,10 @@ function add(job) {
   return entry;
 }
 async function settle(job) {
-  if (job.state !== "download" || !Number.isInteger(job.download)) return;
+  const ready = () => jobs.has(job.id) && job.state === "download" && Number.isInteger(job.download);
+  if (!ready()) return;
   const [item] = await chrome.downloads.search({ id: job.download });
-  if (job.state !== "download") return;
+  if (!ready()) return;
   if (!item) return finish(job, "error", "Download removed");
   job.name = item.filename.split(/[\\/]/).at(-1) || job.name;
   job.size = Math.max(item.fileSize, item.totalBytes, 0);
@@ -122,7 +127,9 @@ export async function sendLink(url) {
 }
 export async function sendDownload(download) {
   if (!Number.isInteger(download)) throw Error("Download unavailable");
+  const start = epoch;
   const [item] = await chrome.downloads.search({ id: download });
+  if (start !== epoch) return;
   if (item?.state !== "complete" || !item.exists) throw Error("Download unavailable");
   for (const j of jobs.values())
     if (j.download === download) {
@@ -137,36 +144,38 @@ export async function adopt(url, options) {
   const { group } = options;
   adopting.set(group, (adopting.get(group) ?? 0) + 1);
   try {
-    const item = await identify(url, Date.now(), group);
-    if (item) await take(item, options);
+    const start = epoch;
+    const items = await identify(url, performance.now());
+    if (start !== epoch) return;
+    if (items.length === 1) return await take(items[0], options);
+    const doubt = items.length ? "Several identical downloads" : "Download not identified";
+    finish(add({ name: "", group, state: "checking" }), "error", doubt + ". Send it by hand.");
   } finally {
     const left = adopting.get(group) - 1;
     if (left) adopting.set(group, left);
     else adopting.delete(group);
   }
 }
-async function identify(url, at, group) {
+async function identify(url, at) {
   const find = async () =>
     (await chrome.downloads.search({ orderBy: ["-startTime"], limit: 50 })).filter(
       (item) =>
         (item.finalUrl === url || item.url === url) &&
-        Math.abs(Date.parse(item.startTime) - at) < 1500 &&
+        Math.abs((created.get(item.id) ?? -Infinity) - at) < 300 &&
         ![...jobs.values()].some((j) => j.download === item.id),
     );
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 10; i++) {
     if ((await find()).length) {
       await new Promise((resolve) => setTimeout(resolve, 250));
-      const items = await find();
-      if (items.length === 1) return items[0];
-      if (items.length > 1)
-        finish(add({ name: "", group, state: "checking" }), "error", "Several identical downloads. Send yours by hand.");
-      return;
+      return find();
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+  return [];
 }
 async function take(item, { group, keep, allowed }) {
   const name = item.filename.split(/[\\/]/).at(-1);
+  if ([...jobs.values()].some((j) => j.download === item.id)) return;
   // Nothing is sent from this state, even if the download completes during the check.
   const job = add({ state: "checking", download: item.id, group, name, remove: !keep });
   for (const url of new Set([item.url, item.finalUrl])) {
@@ -213,6 +222,8 @@ async function transfer(job) {
   const reply = async (done) => {
     const end = Date.now() + 60000;
     while (!done()) {
+      if (!jobs.has(job.id)) throw Error("Revoked");
+      if (!hooks.online()) answer = { lost: true };
       if (answer?.error) throw Error(answer.error);
       if (answer?.lost || Date.now() > end) throw Object.assign(Error("Connection lost"), { retry: true });
       await new Promise((resolve) => {
@@ -226,6 +237,8 @@ async function transfer(job) {
   };
   const reader = response.body.getReader();
   try {
+    if (!jobs.has(job.id)) throw Error("Revoked");
+    if (!hooks.online()) throw Object.assign(Error("Connection lost"), { retry: true });
     const { id, name, group, source, size } = job;
     void hooks.send({ type: "file", id, name, size, group, source });
     await reply(() => answer?.offset === 0 || answer?.path);
@@ -271,7 +284,7 @@ export async function pump() {
       changed(job);
       try {
         job.path = await transfer(job);
-        if (job.remove) {
+        if (job.remove && jobs.has(job.id)) {
           await chrome.downloads.removeFile(job.download).catch(quiet);
           await chrome.downloads.erase({ id: job.download }).catch(quiet);
         }
@@ -288,6 +301,10 @@ export async function pump() {
     sending = false;
   }
 }
+chrome.downloads.onCreated.addListener(({ id }) => {
+  created.set(id, performance.now());
+  if (created.size > 100) created.delete(created.keys().next().value);
+});
 chrome.downloads.onChanged.addListener(async ({ id }) => {
   await hooks.initialized();
   for (const job of jobs.values()) if (job.download === id && job.state === "download") void settle(job);
@@ -296,11 +313,15 @@ chrome.downloads.onChanged.addListener(async ({ id }) => {
 export async function recent() {
   const items = await chrome.downloads.search({ orderBy: ["-startTime"], limit: 12 });
   const known = list();
-  const rows = known.filter((j) => !items.some((i) => i.id === j.download) || j.state !== "done");
+  const sendable = (id) => items.some((i) => i.id === id && i.state === "complete" && i.exists);
+  const rows = known
+    .filter((j) => !items.some((i) => i.id === j.download) || j.state !== "done")
+    .map((j) => ({ ...j, sendable: j.state === "error" && sendable(j.download) }));
   for (const item of items) {
     if (item.state !== "complete" || !item.exists || rows.some((j) => j.download === item.id)) continue;
     const job = known.find((j) => j.download === item.id);
-    rows.push({ name: item.filename.split(/[\\/]/).at(-1), ...job, download: item.id, size: item.fileSize });
+    const name = item.filename.split(/[\\/]/).at(-1);
+    rows.push({ name, ...job, download: item.id, size: item.fileSize, sendable: !job });
   }
   const order = (j) => (active.includes(j.state) ? 0 : 1);
   return rows.sort((a, b) => order(a) - order(b) || (b.download ?? 1e9) - (a.download ?? 1e9)).slice(0, 5);

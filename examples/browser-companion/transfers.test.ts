@@ -4,6 +4,11 @@ import { beforeEach, expect, test } from "bun:test";
 type Item = Record<string, unknown> & { id: number };
 let items: Item[], removed: number[], sent: { type: string; name?: string }[], stored: unknown;
 let onChanged: (delta: { id: number }) => void;
+let onCreated: (item: { id: number }) => void;
+const start = (...added: Item[]) => {
+  items.push(...added);
+  added.forEach(onCreated);
+};
 const match = (query: { id?: number }) =>
   items.filter((i) => query.id === undefined || i.id === query.id);
 Object.assign(globalThis, {
@@ -20,6 +25,7 @@ Object.assign(globalThis, {
       cancel: async () => {},
       erase: async () => {},
       removeFile: async (id: number) => void removed.push(id),
+      onCreated: { addListener: (f: typeof onCreated) => (onCreated = f) },
       onChanged: { addListener: (f: typeof onChanged) => (onChanged = f) },
     },
   },
@@ -27,7 +33,7 @@ Object.assign(globalThis, {
 const t = await import("./extension/transfers.js");
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const url = "https://example.com/export";
-const item = (id: number, age = 0): Item => ({
+const item = (id: number): Item => ({
   id,
   url,
   finalUrl: url,
@@ -36,7 +42,6 @@ const item = (id: number, age = 0): Item => ({
   state: "complete",
   exists: true,
   danger: "safe",
-  startTime: new Date(Date.now() - age).toISOString(),
 });
 globalThis.fetch = (async () => new Response("abc")) as unknown as typeof fetch;
 t.setup({
@@ -59,23 +64,25 @@ beforeEach(() => {
 const options = { group: "g", keep: false, allowed: async () => true };
 
 test("an agent's download never takes the user's own copy of the same address", async () => {
-  items = [item(1, 5000)];
+  start(item(1));
+  await wait(400);
   const adopted = t.adopt(url, options);
   await wait(150);
-  items.push(item(2));
+  start(item(2));
   await adopted;
   await t.idle("g", 1000);
   expect(removed).toEqual([2]);
   // Two at the same moment cannot be told apart. Neither is sent nor deleted.
-  items = [item(3), item(4)];
   sent = [];
+  items = [];
+  start(item(3), item(4));
   await t.adopt(url, options);
   expect(sent).toEqual([]);
   expect(removed).toEqual([2]);
   expect(t.list().at(-1)?.error).toMatch(/by hand/);
 });
 test("nothing leaves before the address check, even if the download completes meanwhile", async () => {
-  items = [item(5)];
+  start(item(5));
   let answer = (_: boolean) => {};
   const adopted = t.adopt(url, {
     ...options,
@@ -89,6 +96,32 @@ test("nothing leaves before the address check, even if the download completes me
   await adopted;
   expect(sent).toEqual([]);
   expect(removed).toEqual([]);
+});
+test("a double click makes one transfer, and revoking stops one being identified or read", async () => {
+  start(item(7));
+  await Promise.all([t.adopt(url, options), t.adopt(url, options)]);
+  await t.idle("g", 1000);
+  expect(removed).toEqual([7]);
+  sent = [];
+  items = [];
+  start(item(8));
+  const adopted = t.adopt(url, options);
+  await wait(100);
+  t.clear();
+  await adopted;
+  expect(t.list()).toEqual([]);
+  start(item(9));
+  const reading = Promise.withResolvers<Response>();
+  const { fetch } = globalThis;
+  globalThis.fetch = (() => reading.promise) as unknown as typeof fetch;
+  await t.sendDownload(9);
+  await wait(20);
+  t.clear();
+  reading.resolve(new Response("abc"));
+  globalThis.fetch = fetch;
+  await wait(50);
+  expect(sent).toEqual([]);
+  expect(removed).toEqual([7]);
 });
 test("a job restored without a download ID, or revoked, sends nothing", async () => {
   items = [item(6)];

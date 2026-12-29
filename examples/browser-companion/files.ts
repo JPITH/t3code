@@ -151,6 +151,8 @@ export function append(
     t.offset += bytes.length;
     if (!chunk.last) return { offset: t.offset };
     if (t.offset !== t.size) throw Error("Incomplete file");
+    fsyncSync(t.fd);
+    t.ino = fstatSync(t.fd).ino;
     const { stem, extension } = safeName(t.name);
     for (let n = 1; !t.path; n++) {
       const path = join(downloads, stem + (n > 1 ? " (" + n + ")" : "") + extension);
@@ -162,11 +164,10 @@ export function append(
         if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 999) throw error;
       }
     }
-    t.ino = fstatSync(t.fd).ino;
-    fsyncSync(t.fd);
-    closeSync(t.fd);
-    unlinkSync(t.part);
+    const { fd } = t;
     t.fd = undefined;
+    closeSync(fd);
+    unlinkSync(t.part);
     return { offset: t.offset, path: t.path };
   } catch (error) {
     return abandon(t, error instanceof Error ? error.message : "Write failed");
