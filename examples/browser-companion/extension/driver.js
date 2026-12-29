@@ -26,8 +26,13 @@ export function delay(g, ms) {
     g.signal.addEventListener("abort", abort, { once: true });
   });
 }
-export async function check(g, loading = false) {
-  const t = await chrome.tabs.get(g.tab);
+export async function check(g, loading = false, patience = loading ? 0 : 3000) {
+  let t = await chrome.tabs.get(g.tab);
+  // A pending address settles into a page or a download.
+  for (const end = Date.now() + patience; t.pendingUrl && Date.now() < end; ) {
+    await delay(g, 60);
+    t = await chrome.tabs.get(g.tab);
+  }
   g.signal.throwIfAborted();
   if (
     t.groupId !== g.group ||

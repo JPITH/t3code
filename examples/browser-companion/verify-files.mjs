@@ -329,6 +329,19 @@ try {
     { action: "wait", text: "got large.zip " + large.length + " " + checksum(large) },
   );
   assert(!sent.error, sent.error);
+  const others = await Promise.all(
+    ["notebook révisé.ipynb", "large.zip"].map(async (path) => {
+      const page = await call("browser_open", { browser, task: "Parallel " + path, url: origin + "/" });
+      const other = { browser, task: "Parallel " + path, tab: page.tab };
+      const snap = await call("browser_run", { ...other, steps: [{ action: "snapshot" }] });
+      const { ref } = snap.results[0].items.find((i) => i.type === "file");
+      for (;;) {
+        const result = await call("browser_run", { ...other, steps: [...steps(path, ref), { action: "wait", text: "got " + path }] });
+        if (!result.transferring) return result.error;
+      }
+    }),
+  );
+  assert.deepEqual(others, [undefined, undefined]);
   for (const path of ["missing.pdf", "../pair.json", ".env"])
     assert.match((await second.run(...steps(path, field.ref))).error, /under ~/);
   console.log("PASS upload to a hidden field and to a file dialog, 120 MB in " + (Date.now() - started) + " ms");

@@ -4,6 +4,8 @@ import { webURL } from "./security.js";
 const maxFile = 500 * 1024 * 1024;
 const chunkSize = 768 * 1024;
 const jobs = new Map();
+const adopting = new Map();
+const active = ["checking", "download", "queued", "sending"];
 const waiting = new Map();
 const quiet = () => {};
 let hooks,
@@ -22,7 +24,9 @@ export const fromBase64 = (text) =>
   Uint8Array.fromBase64?.(text) ?? Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
 
 export function fileURL(path) {
-  const parts = path.split(/[\\/]/).map((part, i) => (i === 0 ? part : encodeURIComponent(part)));
+  // A backslash is a separator on Windows and an ordinary character elsewhere.
+  const windows = /^([a-z]:|\\\\)/i.test(path);
+  const parts = path.split(windows ? /[\\/]/ : "/").map((part, i) => (i === 0 ? part : encodeURIComponent(part)));
   // A network folder starts with two separators, a Windows drive has none, a Unix path has one.
   return path.startsWith("\\\\")
     ? "file:" + parts.join("/")
@@ -35,6 +39,11 @@ export async function restore() {
   const { jobs: saved = [] } = await chrome.storage.session.get("jobs");
   for (const job of saved) {
     if (job.state === "sending") job.state = "queued";
+    // Without its download ID or address check, a job could designate another file.
+    if (active.includes(job.state) && (job.state === "checking" || !Number.isInteger(job.download))) {
+      job.state = "error";
+      job.error = "Interrupted. Try again.";
+    }
     jobs.set(job.id, job);
     if (job.state === "download") void settle(job);
   }
@@ -59,7 +68,7 @@ function finish(job, state, error) {
   changed(job);
 }
 export const badge = () =>
-  [...jobs.values()].some((j) => ["download", "queued", "sending"].includes(j.state)) ? "↑" : flash;
+  [...jobs.values()].some((j) => active.includes(j.state)) ? "↑" : flash;
 const percent = (j) => Math.floor((100 * (j.sent ?? 0)) / (j.size || 1));
 export const list = (match = () => true) =>
   [...jobs.values()].filter(match).map((j) => ({
@@ -71,6 +80,13 @@ export const list = (match = () => true) =>
     ...(j.error ? { error: j.error } : {}),
     ...(j.warning ? { warning: j.warning } : {}),
   }));
+// Revoking the server ends every transfer. A later pairing never inherits one.
+export function clear() {
+  for (const job of jobs.values()) job.tries = Infinity;
+  jobs.clear();
+  interrupt();
+  void chrome.storage.session.remove("jobs");
+}
 function add(job) {
   const entry = { id: crypto.randomUUID(), state: "download", tries: 0, ...job };
   jobs.set(entry.id, entry);
@@ -78,6 +94,7 @@ function add(job) {
   return entry;
 }
 async function settle(job) {
+  if (job.state !== "download" || !Number.isInteger(job.download)) return;
   const [item] = await chrome.downloads.search({ id: job.download });
   if (job.state !== "download") return;
   if (!item) return finish(job, "error", "Download removed");
@@ -104,43 +121,72 @@ export async function sendLink(url) {
   }
 }
 export async function sendDownload(download) {
+  if (!Number.isInteger(download)) throw Error("Download unavailable");
   const [item] = await chrome.downloads.search({ id: download });
   if (item?.state !== "complete" || !item.exists) throw Error("Download unavailable");
   for (const j of jobs.values())
     if (j.download === download) {
-      if (["download", "queued", "sending"].includes(j.state)) return;
+      if (active.includes(j.state)) return;
       jobs.delete(j.id);
     }
   await settle(add({ download, name: "" }));
 }
-// A download started by a page in an agent's tab. The browser reports the tab and the final URL.
-export async function adopt(url, { group, keep, allowed }) {
-  for (let i = 0; i < 40; i++) {
-    const items = await chrome.downloads.search({ orderBy: ["-startTime"], limit: 20 });
-    const item = items.find(
+// A download started by a page in an agent's tab. The browser reports the tab and the final URL, but no
+// shared ID. Accept one download created at that moment, and never guess: the user's own must stay theirs.
+export async function adopt(url, options) {
+  const { group } = options;
+  adopting.set(group, (adopting.get(group) ?? 0) + 1);
+  try {
+    const item = await identify(url, Date.now(), group);
+    if (item) await take(item, options);
+  } finally {
+    const left = adopting.get(group) - 1;
+    if (left) adopting.set(group, left);
+    else adopting.delete(group);
+  }
+}
+async function identify(url, at, group) {
+  const find = async () =>
+    (await chrome.downloads.search({ orderBy: ["-startTime"], limit: 50 })).filter(
       (item) =>
         (item.finalUrl === url || item.url === url) &&
-        Date.now() - Date.parse(item.startTime) < 30000 &&
+        Math.abs(Date.parse(item.startTime) - at) < 1500 &&
         ![...jobs.values()].some((j) => j.download === item.id),
     );
-    if (item) {
-      const job = add({ download: item.id, group, name: "", remove: !keep });
-      const real = url.replace(/^blob:/, "");
-      if (!/^data:/.test(url) && !(webURL(real) && (await allowed(real)))) {
-        await chrome.downloads.cancel(item.id).catch(quiet);
-        return finish(job, "error", "Blocked address");
-      }
-      return settle(job);
+  for (let i = 0; i < 40; i++) {
+    if ((await find()).length) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const items = await find();
+      if (items.length === 1) return items[0];
+      if (items.length > 1)
+        finish(add({ name: "", group, state: "checking" }), "error", "Several identical downloads. Send yours by hand.");
+      return;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+}
+async function take(item, { group, keep, allowed }) {
+  const name = item.filename.split(/[\\/]/).at(-1);
+  // Nothing is sent from this state, even if the download completes during the check.
+  const job = add({ state: "checking", download: item.id, group, name, remove: !keep });
+  for (const url of new Set([item.url, item.finalUrl])) {
+    if (!url || /^data:/.test(url)) continue;
+    const real = url.replace(/^blob:/, "");
+    if (!(webURL(real) && (await allowed(real)))) {
+      await chrome.downloads.cancel(item.id).catch(quiet);
+      return finish(job, "error", "Blocked address");
+    }
+  }
+  if (!jobs.has(job.id)) return;
+  job.state = "download";
+  return settle(job);
 }
 export async function idle(group, ms) {
   const end = Date.now() + ms;
   const busy = () =>
     [...jobs.values()].some(
-      (j) => j.group === group && !j.warning && ["download", "queued", "sending"].includes(j.state),
-    );
+      (j) => j.group === group && !j.warning && active.includes(j.state),
+    ) || adopting.has(group);
   while (busy() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 60));
 }
 export function receive(msg) {
@@ -150,6 +196,7 @@ export function interrupt() {
   for (const wake of [...waiting.values()]) wake({ lost: true });
 }
 async function transfer(job) {
+  if (!Number.isInteger(job.download)) throw Error("Download unavailable");
   const [item] = await chrome.downloads.search({ id: job.download });
   if (item?.state !== "complete") throw Error("Download unavailable");
   if (item.fileSize > maxFile) throw Error("File larger than 500 MB");
@@ -255,6 +302,6 @@ export async function recent() {
     const job = known.find((j) => j.download === item.id);
     rows.push({ name: item.filename.split(/[\\/]/).at(-1), ...job, download: item.id, size: item.fileSize });
   }
-  const order = (j) => (["download", "queued", "sending"].includes(j.state) ? 0 : 1);
+  const order = (j) => (active.includes(j.state) ? 0 : 1);
   return rows.sort((a, b) => order(a) - order(b) || (b.download ?? 1e9) - (a.download ?? 1e9)).slice(0, 5);
 }

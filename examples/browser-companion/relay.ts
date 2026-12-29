@@ -72,6 +72,7 @@ type Browser = {
   deadline?: Timer;
   challenge?: { candidate: Pair; transcript: string[]; key: CryptoKey; fresh: boolean };
   link?: ReturnType<typeof channel>;
+  files?: boolean;
 };
 type Peer = ServerWebSocket<Browser>;
 type Stage = {
@@ -89,7 +90,7 @@ type Task = {
   task: string;
   tabs: number[];
   expires?: Timer;
-  stage?: Stage;
+  stages: Map<number, Stage>;
 };
 const tasks = new Map<string, Task>();
 const pending = new Map<
@@ -111,7 +112,7 @@ function release(group: string, error: string, notify = true) {
   if (!task) return;
   clearTimeout(task.expires);
   tasks.delete(group);
-  task.stage?.wake?.();
+  for (const s of task.stages.values()) s.wake?.();
   for (const [id, p] of pending) if (p.group === group) finish(id, { error });
   if (notify) void active.get(task.browser)?.data.link?.send({ type: "stop", group });
 }
@@ -137,22 +138,22 @@ const signal = (s: Stage, ms: number) =>
     };
   });
 // Copy a staged file to the extension in acknowledged chunks. It reaches a site only in the later upload step.
-async function push(group: string, t: Task, s: Stage, fd: number) {
+async function push(group: string, t: Task, tab: number, s: Stage, fd: number) {
   try {
     for (let offset = 0, last = false; !last; ) {
       const bytes = Buffer.alloc(Math.min(chunkSize, s.size - offset));
       if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) throw Error("File changed");
       last = offset + bytes.length === s.size;
-      const message = { type: "stage", group, id: s.id, offset, data: bytes.toString("base64"), last };
+      const message = { type: "stage", group, tab, id: s.id, offset, data: bytes.toString("base64"), last };
       void active.get(t.browser)?.data.link?.send(message);
       offset += bytes.length;
       while (last ? !s.done : offset - s.acked > 3 * chunkSize) {
         const before = s.acked;
         await signal(s, 30000);
-        if (tasks.get(group) !== t || t.stage !== s) return;
+        if (tasks.get(group) !== t || t.stages.get(tab) !== s) throw Error("Transfer replaced");
         if (s.error) throw Error(s.error);
         if (!s.done && s.acked === before)
-          throw Error("The browser did not accept the file. Reload the extension (0.5 or later).");
+          throw Error("The browser stopped answering.");
       }
     }
   } catch (error) {
@@ -161,15 +162,18 @@ async function push(group: string, t: Task, s: Stage, fd: number) {
     closeSync(fd);
   }
 }
-async function stage(group: string, t: Task, name: string) {
+async function stage(group: string, t: Task, tab: number, name: string) {
+  if (!active.get(t.browser)?.data.files)
+    throw Error("Reload the extension in the browser first (0.5 or later).");
   const file = staged(name);
-  let s = t.stage;
+  let s = t.stages.get(tab);
   if (s?.key === file.key && !s.error) closeSync(file.fd);
   else {
     s = { id: crypto.randomUUID(), key: file.key, size: file.size, acked: 0, done: false };
-    t.stage?.wake?.();
-    t.stage = s;
-    void push(group, t, s, file.fd);
+    const old = t.stages.get(tab);
+    t.stages.set(tab, s);
+    old?.wake?.();
+    void push(group, t, tab, s, file.fd);
   }
   for (const end = Date.now() + 25000; !s.done && !s.error && Date.now() < end; ) await Bun.sleep(40);
   if (s.error) throw Error(s.error);
@@ -227,7 +231,7 @@ async function route(owner: Socket, name: string, args: Record<string, unknown>)
     if (typeof url !== "string" || url.length > 4096 || !webURL(url))
       throw Error("Public HTTP(S) URL required");
     const group = crypto.randomUUID();
-    const t: Task = { browser, owner, task, tabs: [] };
+    const t: Task = { browser, owner, task, tabs: [], stages: new Map() };
     tasks.set(group, t);
     const message = { group, task, url: new URL(url).href };
     if (name === "browser_request") {
@@ -253,7 +257,7 @@ async function route(owner: Socket, name: string, args: Record<string, unknown>)
   for (const s of steps as Record<string, unknown>[]) {
     if (s.action !== "upload") batch.push(s);
     else {
-      const file = await stage(group, t, s.path as string);
+      const file = await stage(group, t, tab, s.path as string);
       if (!file.done)
         return {
           transferring: { file: s.path, percent: Math.floor((100 * file.acked) / file.size) },
@@ -338,6 +342,7 @@ async function receive(peer: Peer, raw: string) {
     return;
   }
   if (msg.type === "pause" && typeof msg.paused === "boolean") {
+    b.files = msg.files === true || b.files;
     save({ ...pair, paused: msg.paused });
     if (msg.paused) clearTasks(id, "Paused by user");
     return;
@@ -358,12 +363,12 @@ async function receive(peer: Peer, raw: string) {
     return b.link!.send({ type: "file", id: msg.id, ...append(id, msg.id, msg) });
   if (t?.browser !== id) return;
   if (msg.type === "staged") {
-    const s = t.stage;
-    if (s?.id !== msg.id) return;
-    if (msg.error) s!.error = String(msg.error);
-    else if (Number.isSafeInteger(msg.offset)) s!.acked = msg.offset;
-    s!.done = !msg.error && msg.done === true;
-    s!.wake?.();
+    const s = [...t.stages.values()].find((s) => s.id === msg.id);
+    if (!s) return;
+    if (msg.error) s.error = String(msg.error);
+    else if (Number.isSafeInteger(msg.offset)) s.acked = msg.offset;
+    s.done = !msg.error && msg.done === true;
+    s.wake?.();
     return;
   }
   if (msg.type === "resolve") {

@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdtempSync,
   readdirSync,
+  renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -61,9 +62,20 @@ test("a transfer keeps its order, size and owner", () => {
   writeFileSync(filler, "");
   truncateSync(filler, 10 * 1024 ** 3);
   expect(files.begin("a", id(), { name: "z", size: 1 }).error).toMatch(/full/);
+  // Two transfers cannot both claim the last free space.
+  truncateSync(filler, 10 * 1024 ** 3 - files.maxFile - 5000);
+  const claim = id();
+  expect(files.begin("a", claim, { name: "z", size: files.maxFile }).offset).toBe(0);
+  expect(files.begin("b", id(), { name: "z", size: files.maxFile }).error).toMatch(/full/);
+  files.interrupt("a");
   rmSync(filler);
   // A repeated start after a lost acknowledgement returns the stored file.
   expect(files.begin("a", key, { name: "x", size: 6 }).path).toBe(join(files.downloads, "x"));
+  // If that file is gone or replaced, the browser must send it again before deleting its copy.
+  writeFileSync(join(files.downloads, "x2"), "abcdef");
+  renameSync(join(files.downloads, "x2"), join(files.downloads, "x"));
+  expect(files.begin("a", key, { name: "x", size: 6 })).toEqual({ offset: 0 });
+  files.interrupt("a");
   for (const chunk of [
     { offset: 1, data: data("abc") },
     { offset: 0, data: data("abcd") },

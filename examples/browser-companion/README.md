@@ -104,9 +104,9 @@ Files travel in 768 KB acknowledged chunks inside the authenticated connection, 
 
 - The user right-clicks a link, an image, a video, an audio element or an open PDF and chooses **Send … to server**. The browser downloads it with the current session and the extension removes the local copy once the server has it.
 - The user opens the extension and presses the arrow next to a recent download. The local copy stays. No other download is ever sent.
-- A download started by a page in an agent’s tab is sent by itself, including generated files and form exports. `browser_run` reports it under `downloads` with its server `path`. The local copy is removed, except in a tab the user shared.
+- A download started by a page in an agent’s tab is sent by itself, including generated files and form exports. `browser_run` reports it under `downloads` with its server `path`. The local copy is removed, except in a tab the user shared. If two identical downloads start at the same moment, neither is sent or removed.
 
-`browser_files` lists what arrived, for every agent on this server. Received files have mode 0600 and are deleted after 7 days. Copy what must last. Names are reduced to one safe component and never replace an existing file. The relay refuses a file that would leave less than 5 GB free, or bring the folder above 10 GB. A lost connection restarts the transfer up to five times.
+`browser_files` lists what arrived, for every agent on this server. Received files have mode 0600 and are deleted after 7 days. Copy what must last. Names are reduced to one safe component and never replace an existing file. The relay refuses a file that would leave less than 5 GB free, or bring the folder above 10 GB. A lost connection restarts the transfer up to five times. Revoking the server cancels every transfer.
 
 Two limits apply. A site whose session cookie is `SameSite=Strict` refuses downloads started by an extension: download the file normally, then use the arrow. A download the browser considers dangerous waits for the user to accept it there.
 

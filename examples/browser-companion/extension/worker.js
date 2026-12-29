@@ -92,7 +92,7 @@ async function free(g, close) {
 }
 function stop(t, close = false, notify = true) {
   if (!t || tasks.get(t.group) !== t) return;
-  delete t.stage;
+  delete t.stages;
   tasks.delete(t.group);
   clearTimeout(t.expiry);
   if (notify) void send({ type: "stop", group: t.group });
@@ -246,8 +246,9 @@ async function run(t, msg) {
       record(t, s.action, g.origin);
       await marker(g, s.action);
       if (s.action === "upload") {
-        if (t.stage?.id !== s.stage || !t.stage.done) throw new ActionError("File not received");
-        s.blob = new Blob(t.stage.parts);
+        const stage = t.stages?.get(msg.tab);
+        if (stage?.id !== s.stage || !stage.done) throw new ActionError("File not received");
+        s.blob = new Blob(stage.parts);
       }
       const result = await execute(g, s);
       live(t);
@@ -259,6 +260,11 @@ async function run(t, msg) {
       results.push(result);
       if (JSON.stringify(results).length > 1500000)
         throw new ActionError("Result too large. Use fewer steps.");
+    }
+    // A click can start a download or a page load just after it returns.
+    if (msg.steps.some((s) => ["click", "doubleClick", "key"].includes(s.action))) {
+      await delay(g, 100);
+      await check(g, true, 2000);
     }
     await transfers.idle(t.group, Math.min(4000, started + 27000 - Date.now()));
     const downloads = transfers.list((j) => j.group === t.group);
@@ -280,14 +286,16 @@ async function dispatch(msg) {
   if (type === "stage") {
     if (!t) return;
     // Blobs live outside the worker's memory. Messages arrive in order.
-    if (msg.offset === 0) t.stage = { id, parts: [], size: 0 };
-    if (t.stage?.id !== id || t.stage.size !== msg.offset)
+    t.stages ??= new Map();
+    if (msg.offset === 0) t.stages.set(msg.tab, { id, parts: [], size: 0 });
+    const stage = t.stages.get(msg.tab);
+    if (stage?.id !== id || stage.size !== msg.offset)
       return send({ type: "staged", group, id, error: "Transfer interrupted" });
     const bytes = transfers.fromBase64(msg.data);
-    t.stage.parts.push(new Blob([bytes]));
-    t.stage.size += bytes.length;
-    t.stage.done = msg.last;
-    return send({ type: "staged", group, id, offset: t.stage.size, done: msg.last });
+    stage.parts.push(new Blob([bytes]));
+    stage.size += bytes.length;
+    stage.done = msg.last;
+    return send({ type: "staged", group, id, offset: stage.size, done: msg.last });
   }
   const reply = (payload) => send({ type: "result", group, id, ...payload });
   const timeout = setTimeout(() => {
@@ -420,7 +428,7 @@ function connect() {
         if (msg.type === "ready" && !ready) {
           ready = true;
           attempts = 0;
-          void send({ type: "pause", paused });
+          void send({ type: "pause", paused, files: true });
           heartbeat = setInterval(() => send({ type: "ping" }), 20000);
           badge();
           void transfers.pump();
@@ -557,6 +565,7 @@ async function popup(m) {
       : false;
     identity = undefined;
     paused = false;
+    transfers.clear();
     void stopAll();
     await chrome.storage.local.remove(["identity", "paused"]);
     const forgotten = await ack;

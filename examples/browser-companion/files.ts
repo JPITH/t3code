@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   fstatSync,
+  fsyncSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -34,6 +35,7 @@ type Transfer = {
   task?: string;
   source?: string;
   path?: string;
+  ino?: number;
   error?: string;
 };
 const transfers = new Map<string, Transfer>();
@@ -99,16 +101,26 @@ export function begin(
     return { error: "File larger than 500 MB" };
   const previous = transfers.get(id);
   if (previous && previous.browser !== browser) return { error: "Invalid transfer" };
-  if (previous?.path) return { offset: previous.size, path: previous.path };
-  if (previous) abandon(previous, "Restarted");
+  if (previous?.path) {
+    // The browser may delete its copy on this answer. Confirm only the exact file still stored.
+    const stat = lstatSync(previous.path, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.ino === previous.ino && stat.size === previous.size && previous.size === size)
+      return { offset: previous.size, path: previous.path };
+    transfers.delete(id);
+  } else if (previous) abandon(previous, "Restarted");
   if ([...transfers.values()].filter((t) => t.fd !== undefined).length >= 8)
     return { error: "Too many transfers" };
+  // Bytes promised to transfers in progress count as used.
+  const promised = [...transfers.values()].reduce(
+    (sum, t) => sum + (t.fd === undefined ? 0 : t.size - t.offset),
+    size,
+  );
   const disk = statfsSync(downloads);
-  if (disk.bavail * disk.bsize - size < reserve) return { error: "Server disk almost full" };
+  if (disk.bavail * disk.bsize - promised < reserve) return { error: "Server disk almost full" };
   const stored = readdirSync(downloads)
     .map((name) => lstatSync(join(downloads, name), { throwIfNoEntry: false })?.size ?? 0)
     .reduce((sum, bytes) => sum + bytes, 0);
-  if (stored + size > quota) return { error: "Received files folder full (10 GB)" };
+  if (stored + promised > quota) return { error: "Received files folder full (10 GB)" };
   const { stem, extension } = safeName(file.name);
   const part = join(downloads, "." + id + ".part");
   const fd = openSync(part, "wx", 0o600);
@@ -150,6 +162,8 @@ export function append(
         if ((error as NodeJS.ErrnoException).code !== "EEXIST" || n > 999) throw error;
       }
     }
+    t.ino = fstatSync(t.fd).ino;
+    fsyncSync(t.fd);
     closeSync(t.fd);
     unlinkSync(t.part);
     t.fd = undefined;

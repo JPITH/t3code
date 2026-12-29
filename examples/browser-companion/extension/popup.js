@@ -25,6 +25,7 @@ const problem = (error) =>
       "Refusé par le site. Télécharge-le toi-même, puis envoie-le d’ici.",
     ],
     [/USER_CANCELED/, "Canceled", "Annulé"],
+    [/Interrupted/, "Interrupted. Try again.", "Interrompu. Réessaie."],
     [/larger than/, "Over 500 MB", "Plus de 500 Mo"],
     [/folder full/, "Received files folder full", "Dossier des fichiers reçus plein (10 Go)"],
     [/disk/, "Server disk almost full", "Disque du serveur presque plein"],
@@ -33,6 +34,7 @@ const problem = (error) =>
   ].find(([pattern]) => pattern.test(error)) ?? [, error, "Échec : " + error]).at(french ? 2 : 1));
 const describe = (f) =>
   ({
+    checking: tr("Checking…", "Vérification…"),
     download: f.warning
       ? tr("Confirm it in your downloads", "À confirmer dans tes téléchargements")
       : tr("Downloading…", "Téléchargement…"),
