@@ -378,6 +378,8 @@ async function pointer(g, list, f, s) {
     await key(g, "ArrowDown");
     result = await after();
   }
+  // A search box that opens its list only once something is typed.
+  if (result.combo) return { clicked: true, focused: true, expanded: false };
   if (result.unchanged) fail("Menu state did not change. Take another snapshot.");
   return result;
 }
