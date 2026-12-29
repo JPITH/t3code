@@ -24,7 +24,7 @@ function marker(g, active) {
     .executeScript({
       target: { tabId: g.tab },
       func: markActivity,
-      args: [g.origin, g.session, active ? activityTitle : null],
+      args: [g.origin, g.session, active || null, g.start + 600000],
       injectImmediately: true,
     })
     .catch(() => {});
@@ -129,6 +129,7 @@ async function share(expected, tabId, capture, expectedUrl) {
     };
     clearTimeout(expiry);
     expiry = setTimeout(stop, 10 * 60 * 1000);
+    marker(grant, "idle");
     send({ type: "approved", label });
     notifyInspectors();
     badge("●");
@@ -146,7 +147,7 @@ async function check(g) {
     tab.id !== g.tab ||
     tab.windowId !== g.window ||
     tab.groupId !== g.group ||
-    !tab.url ||
+    tab.pendingUrl || !tab.url ||
     new URL(tab.url).origin !== g.origin
   )
     throw new StepError("Shared tab changed. Share it again.");
@@ -242,11 +243,13 @@ async function run(msg, g) {
   running = true;
   clearTimeout(activityTimer);
   badge("▶");
-  marker(g, true);
+
   const results = [];
   let image;
   try {
     for (const step of msg.steps) {
+      await check(g);
+      marker(g, step.action);
       if (step.action === "screenshot") {
         image = await screenshot(g);
       } else {
@@ -281,7 +284,7 @@ async function run(msg, g) {
     if (grant === g) {
       activityTimer = setTimeout(() => {
         badge("●");
-        marker(g, false);
+        marker(g, "idle");
       }, 1500);
     }
   }
@@ -293,6 +296,8 @@ chrome.tabs.onDetached.addListener((id) => {
   if (id === grant?.tab) stop();
 });
 chrome.tabs.onUpdated.addListener((id, changes, tab) => {
+  if (id === grant?.tab && changes.status === "complete" && tab.url &&
+      new URL(tab.url).origin === grant.origin) marker(grant, running ? "snapshot" : "idle");
   if (id === grant?.tab && (changes.status === "loading" || changes.url)) pendingCapture?.abort();
   if (
     id === grant?.tab &&
@@ -301,6 +306,12 @@ chrome.tabs.onUpdated.addListener((id, changes, tab) => {
     stop();
 });
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (message.action === "stopFromTab" && grant && sender.tab?.id === grant.tab &&
+      sender.frameId === 0 && sender.origin === grant.origin && message.session === grant.session) {
+    stop();
+    respond(true);
+    return;
+  }
   if (sender.url === chrome.runtime.getURL("devtools.html")) {
     if (!grant || grant.tab !== message.tab) return respond(null);
     const { session, origin, start, responses } = grant;
