@@ -47,7 +47,7 @@ export function stepInPage(step, origin, session) {
     );
   };
   const buttons =
-    "button,a[href],[role=button],[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=tab],[role=combobox],[role=treeitem],[role=switch],summary,[role=checkbox],[role=radio],input[type=checkbox],input[type=radio]";
+    "button,a[href],[role=button],[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=tab],[role=combobox],[role=treeitem],[role=switch],summary,[role=checkbox],[role=radio],[role=slider],[role=spinbutton],input[type=checkbox],input[type=radio]";
   function fieldLabel(node) {
     const ids = node.getAttribute("aria-labelledby");
     if (ids) {
@@ -222,7 +222,8 @@ export function stepInPage(step, origin, session) {
           .filter((o) => !o.matches(":disabled") && !o.hidden && !o.closest("optgroup[hidden]"))
           .slice(0, 60)
           .map((o) => o.label.slice(0, 100));
-        items.push({ ref, label: label(node), type: "select", options });
+        const value = node.selectedOptions[0]?.label.slice(0, 100);
+        items.push({ ref, label: label(node), type: "select", value, options });
       } else {
         items.push({
           ref,
@@ -232,6 +233,11 @@ export function stepInPage(step, origin, session) {
             ? { expanded: node.getAttribute("aria-expanded") === "true" }
             : {}),
           ...(checked(node) !== null ? { checked: checked(node) } : {}),
+          ...(editable(node) && !node.isContentEditable && node.value
+            ? { value: node.value.slice(0, 100) }
+            : node.ariaValueNow
+              ? { value: node.ariaValueText || node.ariaValueNow }
+              : {}),
           ...(node.hasAttribute("aria-selected") ? { selected: node.ariaSelected === "true" } : {}),
           type:
             node.type === "file"
@@ -447,10 +453,15 @@ export function stepInPage(step, origin, session) {
           : { error: "Selection rejected" };
       node.selectedIndex = matches[0].index;
     } else {
-      if (step.mode === "verify")
-        return (node.isContentEditable ? node.innerText : node.value) === step.text
-          ? { filled: true }
-          : { error: "Field rejected or reformatted the value. Check before retrying." };
+      if (step.mode === "verify") {
+        const value = node.isContentEditable ? node.innerText : node.value;
+        if (value === step.text) return { filled: true };
+        // Phone, amount and date masks only change separators.
+        const plain = (text) => text.normalize("NFKC").replace(/[^\p{L}\p{N}]/gu, "").toLowerCase();
+        if (plain(value) && plain(value) === plain(step.text))
+          return { filled: true, reformatted: value.slice(0, 200) };
+        return { error: "The site changed the value. The field now contains: " + JSON.stringify(value.slice(0, 200)) };
+      }
       node.focus({ preventScroll: true });
       if (node.getRootNode().activeElement !== node || redacted(node)) return blocked;
       if (node.isContentEditable) document.getSelection().selectAllChildren(node);

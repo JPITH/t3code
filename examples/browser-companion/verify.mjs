@@ -56,7 +56,7 @@ const server = Bun.serve({
         '<input type=password placeholder=secret value=fixture-value><input autocomplete=cc-number value=999999><input aria-label="Code de vérification" value=123456><input autocomplete=one-time-code><button>Supprimer</button>',
       );
     return html(`<label><input type=checkbox> Retrait sur place</label>
-    <input aria-label="Ville" oncontextmenu="event.preventDefault();this.dataset.right=event.isTrusted"><input aria-label="Site" type=url><textarea aria-label="Note"></textarea>
+    <input aria-label="Ville" oncontextmenu="event.preventDefault();this.dataset.right=event.isTrusted"><input aria-label="Site" type=url><textarea aria-label="Note"></textarea><input aria-label="Mobile" oninput="this.value=this.value.replace(/\\D/g,'').replace(/^(.)(..)(..)(..)(..)$/,'$1 $2 $3 $4 $5')">
     <select aria-label="Mode"><option>Standard</option><option>Express</option></select>
     <button aria-expanded=false aria-haspopup=menu onclick="this.ariaExpanded='true';this.dataset.n=1+(+this.dataset.n||0)">Options</button>
     <button role=combobox aria-expanded=false onkeydown="if(event.key==='ArrowDown')this.ariaExpanded='true'">Clavier</button>
@@ -222,6 +222,15 @@ try {
     ["Mode", "Express"],
   ])
     assert.deepEqual(await step("fill", { ...ref(name), text }), { filled: true });
+  assert.deepEqual(await step("fill", { ...ref("Mobile"), text: "677123405" }), {
+    filled: true,
+    reformatted: "6 77 12 34 05",
+  });
+  assert.match(await step("fill", { ...ref("Mobile"), text: "a12" }), /now contains: "12"/);
+  assert.match(
+    (await run(al, a, { action: "inspect", ...ref("Mode") }, { action: "click", ref: crypto.randomUUID() })).error,
+    /^Step 2 \(click\): Stale.*Earlier steps took effect/,
+  );
   assert.deepEqual(await step("select", { ...ref("Mode"), text: "Standard" }), { filled: true });
   assert.equal((await step("click", ref("Options"))).expanded, true);
   assert.equal((await step("click", ref("Clavier"))).expanded, true);

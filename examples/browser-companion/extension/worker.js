@@ -238,9 +238,11 @@ async function run(t, msg) {
   clearTimeout(g.idle);
   const results = [],
     started = Date.now();
-  let image;
+  let image,
+    at = -1;
   try {
-    for (const s of msg.steps) {
+    for (const [i, s] of msg.steps.entries()) {
+      at = i;
       live(t);
       const tab = await check(g);
       g.origin = new URL(tab.url).origin;
@@ -270,6 +272,11 @@ async function run(t, msg) {
     await transfers.idle(t.group, Math.min(4000, started + 27000 - Date.now()));
     const downloads = transfers.list((j) => j.group === t.group);
     return { results, image, ...(downloads.length ? { downloads } : {}) };
+  } catch (error) {
+    // Say which step stopped the batch, so the agent neither repeats nor skips the others.
+    if (error instanceof ActionError && at >= 0 && msg.steps.length > 1 && !g.signal.aborted)
+      error.message = `Step ${at + 1} (${msg.steps[at].action}): ${error.message} ${at ? "Earlier steps took effect. " : ""}Later steps did not run.`;
+    throw error;
   } finally {
     g.busy = false;
     if (!g.signal.aborted) g.idle = setTimeout(() => marker(g, "idle").catch(quiet), 1500);
