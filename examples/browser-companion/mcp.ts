@@ -19,7 +19,12 @@ function channel() {
         id,
         result: {
           isError: true,
-          content: [{ type: "text", text: "Relay unavailable. Check sharing before retrying." }],
+          content: [
+            {
+              type: "text",
+              text: "Relais indisponible. Vérifiez le service Browser Companion et relancez la tâche.",
+            },
+          ],
         },
       });
     pending.clear();
@@ -68,7 +73,7 @@ createInterface({ input: process.stdin })
               ? params.protocolVersion
               : "2025-11-25",
             capabilities: { tools: {} },
-            serverInfo: { name: "browser-companion", version: "0.1.0" },
+            serverInfo: { name: "browser-companion", version: "0.4.0" },
           },
         });
       case "ping":

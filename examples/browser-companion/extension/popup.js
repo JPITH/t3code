@@ -2,94 +2,95 @@ const el = (id) => document.getElementById(id);
 const french = navigator.language.startsWith("fr");
 const tr = (en, fr) => (french ? fr : en);
 document.documentElement.lang = french ? "fr" : "en";
-el("disconnect").title = el("disconnect").ariaLabel = tr("Disconnect", "Déconnexion");
-el("capture").textContent = tr(
-  "Allow screenshots even in the background",
-  "Autoriser les captures même en arrière-plan",
+el("revoke").title = el("revoke").ariaLabel = tr(
+  "Revoke server access",
+  "Révoquer l’accès du serveur",
 );
-el("capture").onclick = () => {
-  el("capture").ariaChecked = String(el("capture").ariaChecked !== "true");
-};
+el("revoke").onclick = () => refresh("revoke");
+el("consent").textContent = tr(
+  "This server can open tabs, read pages, take screenshots and act with your signed-in accounts in the background until you revoke access. Only authorize a trusted SSH tunnel.",
+  "Ce serveur pourra ouvrir des onglets, lire les pages, les capturer et agir avec tes comptes connectés en arrière-plan jusqu’à révocation. Vérifie le tunnel SSH avant d’autoriser.",
+);
 let previous = "",
-  busy = false,
-  revision = 0;
+  revision = 0,
+  pending = false,
+  offlineRevoke = false;
 async function refresh(action = "state", args = {}) {
-  if (busy && action === "state") return;
+  if (pending && action === "state") return;
+  if (action !== "state") pending = true;
   const current = ++revision;
-  busy = true;
   try {
     const s = await chrome.runtime.sendMessage({ action, ...args });
     if (s.error) throw Error(s.error);
-    const [tab] =
-      s.label && !s.origin ? await chrome.tabs.query({ active: true, currentWindow: true }) : [];
+    const [tab] = s.tasks.some((t) => t.request)
+      ? await chrome.tabs.query({ active: true, currentWindow: true })
+      : [];
     if (current !== revision) return;
     const key = JSON.stringify([s, tab?.id, tab?.url, tab?.groupId]);
-    if (key === previous && action === "state") return;
-    if (previous && !s.connected && action === "state")
-      el("error").textContent = tr(
-        "Relay unavailable. Check your local connection.",
-        "Relais indisponible. Vérifie la connexion locale.",
-      );
-    else el("error").textContent = "";
+    if (previous === key && action === "state") return;
     previous = key;
-    const allowed = /^https?:\/\//.test(tab?.url) && tab.groupId === -1 && !tab.incognito;
-    document.body.classList.toggle("online", !!s.browserId);
-    document.body.classList.toggle("sharing", !!s.origin);
-    el("disconnect").hidden = !s.connected;
-    el("status").textContent = s.origin
-      ? tr("Sharing for up to 10 min", "Partage · 10 min max")
-      : s.label
-        ? tr("Sharing requested", "Accès demandé")
-        : s.browserId
-          ? tr("Connected · No tab shared", "Connecté · Aucun partage")
-          : s.connected
-            ? tr("Connecting…", "Connexion…")
-            : tr("Disconnected", "Déconnecté");
+    if (action === "revoke" || action === "authorize") offlineRevoke = !!s.offlineRevoke;
+    el("error").textContent = offlineRevoke
+      ? tr(
+          "Access revoked here. Reset pairing on the server before reconnecting.",
+          "Accès révoqué ici. Réinitialise l’association sur le serveur avant de te reconnecter.",
+        )
+      : "";
+    document.body.classList.toggle("online", s.connected);
+    document.body.classList.toggle("paused", s.paused);
+    el("revoke").hidden = !s.authorized;
+    el("consent").hidden = s.authorized;
     el("id").textContent = s.browserId?.slice(0, 8) ?? "";
-    el("request").hidden = !s.label;
-    el("group").textContent = s.label ?? "";
-    el("site").textContent =
-      s.origin ||
-      (allowed
-        ? new URL(tab.url).origin
-        : tr("Choose an ungrouped web tab", "Choisis un onglet web hors groupe"));
-    el("info").textContent = s.origin
-      ? s.capture
-        ? tr(
-            "Screenshots on, including in the background",
-            "Captures activées, même en arrière-plan",
-          )
-        : tr("Screenshots off", "Captures désactivées")
-      : tr(
-          "Check the code in T3. The agent can inspect controls and network timing, click and type in the background.",
-          "Vérifie le code dans T3. Même en arrière-plan, l’agent peut inspecter la page et les délais réseau, cliquer et écrire.",
-        );
-    el("capture").hidden = !!s.origin || !allowed;
-    el("capture").ariaChecked = "false";
-    const main = el("primary");
-    main.hidden = !!s.browserId && !s.label;
-    main.disabled = (!!s.connected && !s.browserId) || (!!s.label && !s.origin && !allowed);
-    main.textContent = s.origin
-      ? tr("Stop sharing", "Arrêter le partage")
-      : s.label
-        ? tr("Share this tab", "Partager cet onglet")
-        : tr("Connect to T3 Code", "Connecter à T3 Code");
-    main.onclick = () => {
-      if (s.origin) return refresh("stop");
-      if (!s.label) return refresh("connect");
-      return refresh("share", {
-        tab: tab.id,
-        url: tab.url,
-        label: s.label,
-        capture: el("capture").ariaChecked === "true",
-      });
-    };
+    el("status").textContent = !s.authorized
+      ? tr("Not paired", "Non associé")
+      : s.paused
+        ? tr("Paused", "En pause")
+        : s.connected
+          ? tr("Connected", "Connecté")
+          : tr("Check the SSH tunnel", "Vérifie le tunnel SSH");
+    const button = el("primary");
+    button.hidden = false;
+    button.textContent = !s.authorized
+      ? tr("Authorize this server", "Autoriser ce serveur")
+      : s.paused
+        ? tr("Resume", "Reprendre")
+        : tr("Pause all tasks", "Tout mettre en pause");
+    button.onclick = () => refresh(!s.authorized ? "authorize" : s.paused ? "resume" : "pause");
+    const list = el("tasks");
+    list.replaceChildren();
+    for (const t of s.tasks) {
+      const row = document.createElement("article"),
+        body = document.createElement("div"),
+        title = document.createElement("strong"),
+        sub = document.createElement("small"),
+        stop = document.createElement("button");
+      title.textContent = t.task;
+      sub.textContent = t.request
+        ? new URL(t.request).origin + " · " + t.group.slice(0, 6)
+        : t.count + " " + (t.count === 1 ? tr("tab", "onglet") : tr("tabs", "onglets"));
+      stop.className = "stop";
+      stop.title = stop.ariaLabel =
+        (t.request ? tr("Reject", "Refuser") : tr("Stop", "Arrêter")) + " · " + t.task;
+      stop.onclick = () => refresh("stop", { group: t.group });
+      body.append(title, sub);
+      row.append(body, stop);
+      list.append(row);
+      if (t.request) {
+        const share = document.createElement("button");
+        share.className = "share";
+        share.disabled = tab?.url !== t.request || tab?.groupId !== -1 || tab?.incognito;
+        share.textContent = share.disabled
+          ? tr("Select the requested tab", "Sélectionne l’onglet demandé")
+          : tr("Share this tab", "Partager cet onglet");
+        share.onclick = () => refresh("share", { group: t.group, tab: tab.id });
+        list.append(share);
+      }
+    }
   } catch (error) {
     if (current === revision) el("error").textContent = error.message;
   } finally {
-    if (current === revision) busy = false;
+    if (current === revision) pending = false;
   }
 }
-el("disconnect").onclick = () => refresh("disconnect");
 void refresh();
-setInterval(() => refresh(), 500);
+setInterval(() => refresh(), 600);

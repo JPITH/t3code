@@ -1,342 +1,547 @@
-import { markActivity, stepInPage } from "./page.js";
+import { channel, fixture, keyFor, proof, random, token, verify, webURL } from "./security.js";
+import { ActionError, check, delay, detach, enable, event, execute, marker } from "./driver.js";
 
+const endpoint = "ws://127.0.0.1:18761/browser";
+const lookups = new Map();
+const tasks = new Map(),
+  tabs = new Map(),
+  cleaning = new Set();
+let revoked;
 let socket,
+  link,
+  ready = false,
+  identity,
+  paused = false,
+  retry,
+  attempts = 0,
   heartbeat,
-  browserId,
-  label,
-  expiry,
-  grant,
-  running = false;
-let pendingCapture, activityTimer;
-const activityTitle = navigator.language.startsWith("fr")
-  ? "T3 agit sur l’onglet partagé"
-  : "T3 is working on the shared tab";
-const send = (data) => {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(data));
-};
-function badge(text) {
-  chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color: text === "▶" ? "#00684a" : "#4338ca" });
-  chrome.action.setTitle({ title: text === "▶" ? activityTitle : "Browser Companion" });
+  deadline,
+  log = [];
+const send = (message) => link?.send(message);
+const quiet = () => {};
+function badge() {
+  const busy = [...tabs.values()].some((g) => g.busy);
+  const text = paused
+    ? "Ⅱ"
+    : !ready
+      ? identity
+        ? "…"
+        : ""
+      : [...tasks.values()].some((t) => t.request)
+        ? "?"
+        : busy
+          ? "▶"
+          : tabs.size
+            ? "●"
+            : "ON";
+  void chrome.action.setBadgeText({ text });
+  void chrome.action.setBadgeBackgroundColor({ color: busy ? "#00684a" : "#5140b9" });
 }
-function marker(g, active) {
-  void chrome.scripting
-    .executeScript({
-      target: { tabId: g.tab },
-      func: markActivity,
-      args: [g.origin, g.session, active || null, g.start + 600000],
-      injectImmediately: true,
-    })
-    .catch(() => {});
+function record(t, action, origin) {
+  log.push({ time: new Date().toISOString(), task: t.task, action, origin });
+  log = log.slice(-200);
+  void chrome.storage.local.set({ log });
 }
-function notifyInspectors() {
-  void chrome.runtime.sendMessage({ type: "inspectChanged" }).catch(() => {});
+function remember() {
+  return chrome.storage.session.set({
+    owned: [...tabs.values()].map(({ tab, group }) => ({ tab, group })),
+  });
 }
-function stop() {
-  const previous = grant;
-  if (label) send({ type: "stop", label });
-  label = grant = undefined;
-  pendingCapture?.abort();
-  clearTimeout(activityTimer);
-  if (previous) {
-    marker(previous, false);
-    notifyInspectors();
+function report(t) {
+  if (tasks.get(t.group) === t)
+    void send({
+      type: "tabs",
+      group: t.group,
+      tabs: [...tabs.values()].filter((g) => g.t === t && g.attached).map((g) => g.tab),
+    });
+  badge();
+}
+async function free(g, close) {
+  cleaning.add(g.tab);
+  tabs.delete(g.tab);
+  g.controller.abort();
+  clearTimeout(g.idle);
+  try {
+    await detach(g);
+    const tab = await chrome.tabs.get(g.tab);
+    if (g.group !== undefined && tab.groupId === g.group) {
+      if (close) await chrome.tabs.remove(g.tab);
+      else await chrome.tabs.ungroup(g.tab);
+    }
+  } catch {
+  } finally {
+    cleaning.delete(g.tab);
+    await remember();
   }
-  clearTimeout(expiry);
-  badge(browserId ? "ON" : "");
-  if (previous)
-    void chrome.tabs
-      .get(previous.tab)
-      .then((tab) => {
-        if (tab.groupId === previous.group) return chrome.tabs.ungroup(previous.tab);
-      })
-      .catch(() => {});
+}
+function stop(t, close = false, notify = true) {
+  if (!t || tasks.get(t.group) !== t) return;
+  tasks.delete(t.group);
+  clearTimeout(t.expiry);
+  if (notify) void send({ type: "stop", group: t.group });
+  const owned = [...tabs.values()].filter((g) => g.t === t);
+  record(t, close ? "close" : "stop", owned[0]?.origin);
+  const done = Promise.all(owned.map((g) => free(g, close)));
+  badge();
+  return done;
+}
+function stopAll() {
+  return Promise.all([...tasks.values()].map((t) => stop(t, false, false)));
+}
+function drop(g) {
+  if (tabs.get(g.tab) !== g) return;
+  void free(g, false);
+  if ([...tabs.values()].some((other) => other.t === g.t)) report(g.t);
+  else void stop(g.t);
+}
+function live(t) {
+  if (!identity || !ready || paused || tasks.get(t.group) !== t)
+    throw new ActionError("Task stopped");
+}
+function allowed(t, url) {
+  if (!webURL(url)) return false;
+  const host = new URL(url).hostname;
+  if (fixture(url) || host.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (!ready || paused || lookups.size >= 64) return false;
+  const id = crypto.randomUUID();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => done(false), 4500);
+    function done(ok) {
+      clearTimeout(timer);
+      lookups.delete(id);
+      resolve(ok);
+    }
+    lookups.set(id, done);
+    void send({ type: "resolve", id, host, group: t.group });
+  });
+}
+async function own(t, tab, url, starting = false) {
+  live(t);
+  if (
+    !webURL(url) ||
+    !tab?.id ||
+    tab.incognito ||
+    tabs.has(tab.id) ||
+    cleaning.has(tab.id) ||
+    (tab.groupId !== -1 && tab.groupId !== t.id) ||
+    (t.window && tab.windowId !== t.window)
+  )
+    throw new ActionError("Choose an ungrouped public web tab");
+  const controller = new AbortController();
+  const verified = new Set();
+  async function permit(url) {
+    const ok = await allowed(t, url);
+    if (ok) {
+      if (verified.size >= 128) verified.clear();
+      verified.add(new URL(url).origin);
+    }
+    return ok;
+  }
+  const g = {
+    t,
+    allowed: permit,
+    verified,
+    tab: tab.id,
+    window: tab.windowId,
+    controller,
+    signal: controller.signal,
+    session: crypto.randomUUID(),
+    origin: new URL(url).origin,
+    starting,
+    refs: new Map(),
+    sessions: new Set(),
+    responses: [],
+    methods: new Map(),
+    busy: true,
+  };
+  tabs.set(g.tab, g);
+  try {
+    g.group =
+      tab.groupId === t.id
+        ? t.id
+        : await chrome.tabs.group({
+            tabIds: [g.tab],
+            ...(t.id !== undefined ? { groupId: t.id } : {}),
+          });
+    live(t);
+    if (t.id === undefined) {
+      t.id = g.group;
+      t.window = g.window;
+      await chrome.tabGroups.update(t.id, { title: t.task, color: "purple" });
+    }
+    await remember();
+    let current = await check(g, true);
+    for (let i = 0; starting && (!current.url || current.pendingUrl) && i < 40; i++) {
+      await delay(g, 50);
+      current = await check(g, true);
+    }
+    if (!starting && (current.url !== url || current.pendingUrl || !(await permit(url))))
+      throw new ActionError("Tab changed");
+    if (starting && current.url !== "about:blank") throw new ActionError("New tab changed");
+    live(t);
+    const before = await check(g, true);
+    if (before.url !== current.url || before.pendingUrl) throw new ActionError("Tab changed");
+    await chrome.debugger.attach({ tabId: g.tab }, "1.3");
+    g.attached = true;
+    if (g.signal.aborted) {
+      await detach(g);
+      live(t);
+      throw new ActionError("Tab changed");
+    }
+    await enable(g);
+    if (starting) await execute(g, { action: "navigate", url });
+    else await marker(g, "idle");
+    await check(g);
+    g.busy = false;
+    report(t);
+    record(t, starting ? "open" : "share", g.origin);
+    return { task: t.task, tab: g.tab };
+  } catch (e) {
+    if (tabs.get(g.tab) === g) await free(g, false);
+    else if (
+      g.group !== undefined &&
+      (await chrome.tabs.get(g.tab).catch(quiet))?.groupId === g.group
+    )
+      await chrome.tabs.ungroup(g.tab).catch(quiet);
+    throw e;
+  }
+}
+async function run(t, msg) {
+  const g = tabs.get(msg.tab);
+  if (!g || g.t !== t || !g.attached || g.busy)
+    throw new ActionError("Tab unavailable or busy. Check browser_list.");
+  g.busy = true;
+  badge();
+  clearTimeout(g.idle);
+  const results = [];
+  let image;
+  try {
+    for (const s of msg.steps) {
+      live(t);
+      const tab = await check(g);
+      g.origin = new URL(tab.url).origin;
+      record(t, s.action, g.origin);
+      await marker(g, s.action);
+      const result = await execute(g, s);
+      live(t);
+      await check(g, true);
+      if (result.image) {
+        image = result.image;
+        delete result.image;
+      }
+      results.push(result);
+      if (JSON.stringify(results).length > 1500000)
+        throw new ActionError("Result too large. Use fewer steps.");
+    }
+    return { results, image };
+  } finally {
+    g.busy = false;
+    if (!g.signal.aborted) g.idle = setTimeout(() => marker(g, "idle").catch(quiet), 1500);
+    badge();
+  }
+}
+async function dispatch(msg) {
+  if (msg.type === "pong") return;
+  if (msg.type === "resolved") return lookups.get(msg.id)?.(msg.allowed === true);
+  const { group, id, type, task, url } = msg;
+  let t = tasks.get(group);
+  if (type === "stop") return stop(t, false, false);
+  if (paused || !ready || !identity) return;
+  const reply = (payload) => send({ type: "result", group, id, ...payload });
+  const timeout = setTimeout(() => {
+    if (t) {
+      void reply({ error: "30 s timeout. Verify state before retrying." });
+      void stop(t);
+    }
+  }, 30000);
+  try {
+    if (type === "open" || type === "request") {
+      if (t || !webURL(url) || tasks.size >= 16) throw new ActionError("Invalid task or URL");
+      t = { group, task };
+      tasks.set(group, t);
+      if (type === "request") {
+        t.request = url;
+        t.expiry = setTimeout(() => stop(t), 120000);
+        badge();
+        return;
+      }
+      const tab = await chrome.tabs.create({ url: "about:blank", active: false });
+      const result = await own(t, tab, url, true);
+      await reply({ result });
+    } else if (type === "run" && t) {
+      const result = await run(t, msg);
+      live(t);
+      await reply({ result });
+    } else if (type === "close" && t) {
+      await stop(t, true, false);
+      await reply({ result: { closed: true }, ended: true });
+      await send({ type: "stop", group });
+    } else throw new ActionError("Task not available");
+  } catch (error) {
+    if (ready && !paused && identity) {
+      await reply({
+        ended: type === "open",
+        error:
+          error instanceof ActionError
+            ? error.message
+            : "Tab unavailable. Check navigation and debugger access before retrying.",
+      });
+      if (type === "open") await stop(t);
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 function disconnect() {
-  browserId = undefined;
-  stop();
+  for (const done of lookups.values()) done(false);
+  const ws = socket;
+  socket = link = undefined;
+  ready = false;
   clearInterval(heartbeat);
-  socket?.close();
-  socket = undefined;
+  clearTimeout(deadline);
+  clearTimeout(retry);
+  ws?.close();
+  void stopAll();
+  if (identity)
+    retry = setTimeout(() => connect(), Math.min(30000, 1000 * 2 ** Math.min(attempts++, 5)));
+  badge();
 }
-async function connect() {
-  if (socket) return;
-  const ws = new WebSocket("ws://127.0.0.1:18761/browser");
+function connect() {
+  clearTimeout(retry);
+  if (socket || !identity) return;
+  const ws = new WebSocket(endpoint);
   socket = ws;
-  const name = navigator.brave ? "Brave" : navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome";
-  ws.onopen = () => {
-    if (ws === socket) send({ type: "hello", name });
+  const { id, secret } = identity;
+  const nonce = random();
+  let chain = Promise.resolve(),
+    authenticated = false;
+  const arm = (ms) => {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => {
+      if (ws === socket) disconnect();
+    }, ms);
+  };
+  arm(8000);
+  ws.onopen = async () => {
+    if (ws !== socket) return;
+    const pair = identity.initial === true;
+    if (pair) {
+      // Persist consumption before the first send. Reconnection can never resend this key.
+      delete identity.initial;
+      await chrome.storage.local.set({ identity });
+      if (ws !== socket) return;
+    }
+    ws.send(
+      JSON.stringify({
+        type: "hello",
+        id,
+        nonce,
+        name: navigator.brave ? "Brave" : navigator.userAgent.includes("Edg/") ? "Edge" : "Chrome",
+        ...(pair ? { secret } : {}),
+      }),
+    );
   };
   ws.onclose = () => {
     if (ws === socket) disconnect();
   };
-  ws.onmessage = (event) => {
-    if (ws !== socket) return;
-    const msg = JSON.parse(event.data);
-    if (msg.type === "ready") {
-      browserId = msg.id;
-      heartbeat = setInterval(() => send({ type: "ping" }), 20000);
-      badge("ON");
-    }
-    if (msg.type === "request" && !label) {
-      label = msg.label;
-      badge("?");
-      expiry = setTimeout(stop, 120000);
-    }
-    if (msg.type === "stop") stop();
-    if (msg.type === "run" && msg.label === label) {
-      if (!grant || running)
-        send({ type: "result", id: msg.id, label, error: "Busy or not shared" });
-      else void run(msg, grant);
-    }
+  ws.onmessage = (e) => {
+    chain = chain
+      .then(async () => {
+        if (ws !== socket) return;
+        const frame = JSON.parse(e.data);
+        if (!authenticated) {
+          if (frame.type !== "challenge" || !token(frame.challenge)) throw Error();
+          const transcript = [
+            id,
+            nonce,
+            frame.challenge,
+            "chrome-extension://" + chrome.runtime.id,
+          ];
+          const key = await keyFor(secret);
+          if (!(await verify(key, transcript, "relay", frame.mac))) throw Error();
+          const state = paused;
+          const mac = await proof(key, transcript, ["browser", state]);
+          if (ws !== socket) return;
+          authenticated = true;
+          link = channel(ws, key, transcript, "browser");
+          ws.send(JSON.stringify({ type: "auth", paused: state, mac }));
+          return;
+        }
+        const msg = await link.read(frame);
+        if (ws !== socket) return;
+        arm(45000);
+        if (msg.type === "revoked" && revoked) {
+          revoked(true);
+          return;
+        }
+        if (msg.type === "ready" && !ready) {
+          ready = true;
+          attempts = 0;
+          void send({ type: "pause", paused });
+          heartbeat = setInterval(() => send({ type: "ping" }), 20000);
+          badge();
+        } else if (ready) void dispatch(msg);
+      })
+      .catch(() => {
+        if (ws === socket) disconnect();
+      });
   };
 }
-async function share(expected, tabId, capture, expectedUrl) {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (
-    !label ||
-    label !== expected ||
-    grant ||
-    tab?.id !== tabId ||
-    tab.url !== expectedUrl ||
-    tab.groupId !== -1 ||
-    !/^https?:\/\//.test(tab.url) ||
-    tab.incognito
-  )
-    throw Error("Select an ungrouped web tab and reopen the extension.");
-  const group = await chrome.tabs.group({ tabIds: [tab.id] });
-  try {
-    await chrome.tabGroups.update(group, { title: expected, color: "purple" });
-    const current = await chrome.tabs.get(tab.id);
-    if (
-      label !== expected ||
-      grant ||
-      current.groupId !== group ||
-      current.windowId !== tab.windowId ||
-      current.url !== expectedUrl ||
-      current.pendingUrl
-    )
-      throw Error("Request expired or tab changed.");
-    grant = {
-      tab: tab.id,
-      window: tab.windowId,
-      group,
-      origin: new URL(tab.url).origin,
-      capture,
-      start: Date.now(),
-      responses: [],
-      session: crypto.randomUUID(),
-    };
-    clearTimeout(expiry);
-    expiry = setTimeout(stop, 10 * 60 * 1000);
-    marker(grant, "idle");
-    send({ type: "approved", label });
-    notifyInspectors();
-    badge("●");
-  } catch (error) {
-    await chrome.tabs.ungroup(tab.id);
-    throw error;
+async function init() {
+  const stored = await chrome.storage.local.get(["identity", "paused", "log"]);
+  identity = stored.identity;
+  paused = !!stored.paused;
+  log = stored.log ?? [];
+  const { owned = [] } = await chrome.storage.session.get("owned");
+  for (const g of owned) {
+    if ((await chrome.tabs.get(g.tab).catch(quiet))?.groupId === g.group) {
+      await chrome.debugger.detach({ tabId: g.tab }).catch(quiet);
+      await chrome.tabs.ungroup(g.tab).catch(quiet);
+    }
   }
+  await remember();
+  await chrome.alarms.create("reconnect", { periodInMinutes: 0.5 });
+  badge();
+  connect();
 }
-// Browser API errors can include the URL of a page outside the grant.
-class StepError extends Error {}
-async function check(g) {
-  const tab = await chrome.tabs.get(g.tab);
+const initialized = init();
+const wake = () => initialized.then(() => connect());
+chrome.runtime.onInstalled.addListener(wake);
+chrome.runtime.onStartup.addListener(wake);
+chrome.alarms.onAlarm.addListener(wake);
+chrome.debugger.onEvent.addListener((source, method, p) => {
+  const g = tabs.get(source.tabId);
+  if (g?.attached)
+    void event(g, source, method, p, () => stop(g.t)).catch(() => {
+      if (!g.signal.aborted) void stop(g.t);
+    });
+});
+chrome.debugger.onDetach.addListener(({ tabId }) => {
+  const g = tabs.get(tabId);
+  if (g) drop(g);
+});
+function changed(id) {
+  const g = tabs.get(id);
+  if (g) drop(g);
+}
+chrome.tabs.onRemoved.addListener(changed);
+chrome.tabs.onDetached.addListener(changed);
+chrome.tabs.onUpdated.addListener((id, changes, tab) => {
+  const g = tabs.get(id);
+  if (!g || g.group === undefined) return;
   if (
-    grant !== g ||
-    tab.id !== g.tab ||
-    tab.windowId !== g.window ||
     tab.groupId !== g.group ||
-    tab.pendingUrl || !tab.url ||
-    new URL(tab.url).origin !== g.origin
+    tab.windowId !== g.window ||
+    (changes.url && !webURL(changes.url) && !(g.starting && changes.url === "about:blank"))
   )
-    throw new StepError("Shared tab changed. Share it again.");
-  return tab;
-}
-async function checkDocument(g, signal, expected) {
-  const tab = await check(g);
-  const [frame] = await chrome.scripting.executeScript({
-    target: { tabId: g.tab },
-    func: (origin) => location.origin === origin,
-    args: [g.origin],
-  });
-  if (
-    tab.pendingUrl ||
-    signal.aborted ||
-    grant !== g ||
-    !frame?.result ||
-    !frame.documentId ||
-    (expected && frame.documentId !== expected)
-  )
-    throw new StepError("Shared document changed or capture canceled.");
-  return { documentId: frame.documentId, width: tab.width, height: tab.height };
-}
-
-async function captureFrame(g, controller, documentId) {
-  const { signal } = controller;
-  const url = chrome.runtime.getURL("offscreen.html");
-  let onConnect, port, frameTimeout;
-  try {
-    const connected = new Promise((resolve) => {
-      onConnect = (candidate) => {
-        if (
-          candidate.name === "screenshot" &&
-          candidate.sender?.url === url &&
-          !candidate.sender.tab
-        )
-          resolve(candidate);
-      };
-      chrome.runtime.onConnect.addListener(onConnect);
-      signal.addEventListener("abort", () => resolve(null), { once: true });
-    });
-    await chrome.offscreen.createDocument({
-      url,
-      reasons: ["USER_MEDIA"],
-      justification: "Take one authorized screenshot of the shared tab without audio.",
-    });
-    port = await connected;
-    await checkDocument(g, signal, documentId);
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: g.tab });
-    if (!streamId) throw new StepError("No capture permission for the shared tab.");
-    const { width, height } = await checkDocument(g, signal, documentId);
-    return await new Promise((resolve) => {
-      port.onMessage.addListener(resolve);
-      port.onDisconnect.addListener(() => resolve(null));
-      signal.addEventListener("abort", () => resolve(null), { once: true });
-      // Chromium can focus the source after one second. Tear down stalled streams early.
-      frameTimeout = setTimeout(() => controller.abort(), 500);
-      port.postMessage({ streamId, width, height });
-    });
-  } finally {
-    clearTimeout(frameTimeout);
-    chrome.runtime.onConnect.removeListener(onConnect);
-    port?.disconnect();
-    await chrome.offscreen.closeDocument().catch(() => {});
+    return drop(g);
+  if (changes.status === "complete" && g.attached && !g.starting && webURL(tab.url)) {
+    g.origin = new URL(tab.url).origin;
+    void marker(g, "idle").catch(quiet);
   }
-}
-
-async function screenshot(g) {
-  if (!g.capture) throw new StepError("Screenshots not granted");
-  const controller = new AbortController();
-  pendingCapture = controller;
-  const { signal } = controller;
-  const timeout = setTimeout(() => controller.abort(), 10000);
+});
+chrome.webNavigation.onCreatedNavigationTarget.addListener(async ({ sourceTabId, tabId, url }) => {
+  const parent = tabs.get(sourceTabId);
+  if (!parent?.attached || !webURL(url) || tabs.size >= 64) return;
   try {
-    const { documentId } = await checkDocument(g, signal);
-    const image = await captureFrame(g, controller, documentId);
-    await checkDocument(g, signal, documentId);
-    if (!image?.startsWith("data:image/jpeg;base64,"))
-      throw new StepError("Could not read the shared tab video frame in time.");
-    if (image.length > 4000000) throw new StepError("Image too large");
-    return image;
-  } catch (error) {
-    if (error instanceof StepError) throw error;
-    throw new StepError(
-      "Tab capture unavailable. Reopen the extension on the shared tab and retry.",
-    );
-  } finally {
-    clearTimeout(timeout);
-    pendingCapture = undefined;
-  }
-}
-async function run(msg, g) {
-  running = true;
-  clearTimeout(activityTimer);
-  badge("▶");
-
-  const results = [];
-  let image;
-  try {
-    for (const step of msg.steps) {
-      await check(g);
-      marker(g, step.action);
-      if (step.action === "screenshot") {
-        image = await screenshot(g);
-      } else {
-        await check(g);
-        const [injection] = await chrome.scripting.executeScript({
-          target: { tabId: g.tab },
-          func: stepInPage,
-          args: [step, g.origin, g.session],
-        });
-        await check(g);
-        if (!injection?.result || injection.result.error)
-          throw new StepError(injection?.result?.error || "Page changed");
-        if (step.action === "diagnostics") injection.result.devtools = g.responses.slice();
-        results.push(injection.result);
+    await check(parent);
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.incognito && tab.windowId === parent.window) {
+      // A child can start on about:blank. Do not attach until its public document commits.
+      if (tab.status === "complete" && webURL(tab.url)) await own(parent.t, tab, tab.url);
+      else {
+        const listener = (id, change, next) => {
+          if (id !== tabId || change.status !== "complete") return;
+          cleanup();
+          if (webURL(next.url) && tabs.get(sourceTabId) === parent)
+            void own(parent.t, next, next.url).catch(quiet);
+        };
+        function cleanup() {
+          chrome.tabs.onUpdated.removeListener(listener);
+          clearTimeout(timer);
+        }
+        const timer = setTimeout(cleanup, 12000);
+        chrome.tabs.onUpdated.addListener(listener);
       }
     }
-    if (grant === g) send({ type: "result", label, id: msg.id, results, image });
-  } catch (error) {
-    if (grant === g)
-      send({
-        type: "result",
-        label,
-        id: msg.id,
-        error:
-          "Completed " +
-          results.length +
-          " steps. Check state before retrying. " +
-          (error instanceof StepError ? error.message : "Shared page unavailable."),
-      });
-  } finally {
-    running = false;
-    if (grant === g) {
-      activityTimer = setTimeout(() => {
-        badge("●");
-        marker(g, "idle");
-      }, 1500);
+  } catch {}
+});
+async function popup(m) {
+  await initialized;
+  if (m.action === "authorize" && !identity && !revoked) {
+    identity = { secret: random(), id: random(), initial: true };
+    paused = false;
+    await chrome.storage.local.set({ identity, paused });
+    connect();
+  }
+  if (m.action === "pause" || m.action === "resume") {
+    paused = m.action === "pause";
+    if (paused) void stopAll();
+    if (ready) void send({ type: "pause", paused });
+    badge();
+    await chrome.storage.local.set({ paused });
+  }
+  if (m.action === "revoke") {
+    const ack = ready
+      ? new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), 2500);
+          revoked = (ok) => {
+            clearTimeout(timer);
+            resolve(ok);
+          };
+          void send({ type: "revoke" });
+        })
+      : false;
+    identity = undefined;
+    paused = false;
+    void stopAll();
+    await chrome.storage.local.remove(["identity", "paused"]);
+    const forgotten = await ack;
+    revoked = undefined;
+    disconnect();
+    if (!forgotten) return { authorized: false, connected: false, tasks: [], offlineRevoke: true };
+  }
+  const t = tasks.get(m.group);
+  if (m.action === "stop") await stop(t);
+  if (m.action === "share") {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (
+      !t?.request ||
+      tab?.id !== m.tab ||
+      tab.url !== t.request ||
+      tab.pendingUrl ||
+      tab.groupId !== -1
+    )
+      throw new ActionError("Select the exact ungrouped tab and reopen the extension.");
+    const url = t.request;
+    delete t.request;
+    try {
+      await own(t, tab, url);
+      clearTimeout(t.expiry);
+    } catch (error) {
+      await stop(t);
+      throw error;
     }
   }
+  return {
+    authorized: !!identity,
+    browserId: identity?.id,
+    connected: ready,
+    paused,
+    tasks: [...tasks.values()].map((t) => ({
+      group: t.group,
+      task: t.task,
+      request: t.request,
+      count: [...tabs.values()].filter((g) => g.t === t).length,
+    })),
+  };
 }
-chrome.tabs.onRemoved.addListener((id) => {
-  if (id === grant?.tab) stop();
-});
-chrome.tabs.onDetached.addListener((id) => {
-  if (id === grant?.tab) stop();
-});
-chrome.tabs.onUpdated.addListener((id, changes, tab) => {
-  if (id === grant?.tab && changes.status === "complete" && tab.url &&
-      new URL(tab.url).origin === grant.origin) marker(grant, running ? "snapshot" : "idle");
-  if (id === grant?.tab && (changes.status === "loading" || changes.url)) pendingCapture?.abort();
-  if (
-    id === grant?.tab &&
-    (tab.groupId !== grant.group || !tab.url || new URL(tab.url).origin !== grant.origin)
-  )
-    stop();
-});
-chrome.runtime.onMessage.addListener((message, sender, respond) => {
-  if (message.action === "stopFromTab" && grant && sender.tab?.id === grant.tab &&
-      sender.frameId === 0 && sender.origin === grant.origin && message.session === grant.session) {
-    stop();
-    respond(true);
-    return;
-  }
-  if (sender.url === chrome.runtime.getURL("devtools.html")) {
-    if (!grant || grant.tab !== message.tab) return respond(null);
-    const { session, origin, start, responses } = grant;
-    if (message.action === "inspect") return respond({ session, origin, start });
-    if (message.action === "response" && message.session === session) {
-      const { method, status, elapsed } = message;
-      responses.push({ method, status, elapsed });
-      if (responses.length > 30) responses.shift();
-    }
-    return respond(null);
-  }
+chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (sender.url !== chrome.runtime.getURL("popup.html")) return;
-  (async () => {
-    if (message.action === "connect") await connect();
-    if (message.action === "share")
-      await share(message.label, message.tab, message.capture === true, message.url);
-    if (message.action === "stop") stop();
-    if (message.action === "disconnect") disconnect();
-    respond({
-      connected: !!socket,
-      browserId,
-      label,
-      origin: grant?.origin,
-      capture: grant?.capture,
-    });
-  })().catch((error) => respond({ error: error.message }));
+  popup(m)
+    .then(respond)
+    .catch((e) =>
+      respond({ error: e instanceof ActionError ? e.message : "Browser Companion unavailable" }),
+    );
   return true;
 });

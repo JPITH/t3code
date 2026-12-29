@@ -1,9 +1,10 @@
-// Serialized by chrome.scripting into the top frame's isolated world. No page-supplied code.
+// Fixed functions run in an isolated CDP world. Arguments are always passed by value.
 export function stepInPage(step, origin, session) {
   if (location.origin !== origin) return { error: "Page changed" };
   const visible = (node) => {
     for (let host = node.getRootNode().host; host; host = host.getRootNode().host) {
-      if (host.closest('a[href],button,[inert],[aria-hidden=true],[aria-disabled=true]')) return false;
+      if (host.closest("a[href],button,[inert],[aria-hidden=true],[aria-disabled=true]"))
+        return false;
     }
     const rect = node.getBoundingClientRect();
     if (
@@ -24,45 +25,59 @@ export function stepInPage(step, origin, session) {
       if (!inner || inner === hit) break;
       hit = inner;
     }
-    return node.contains(hit) && node.checkVisibility?.({opacityProperty:true,visibilityProperty:true}) !== false;
+    return (
+      node.contains(hit) &&
+      node.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false
+    );
   };
   const buttons =
     "button,a[href],[role=button],[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=tab],[role=combobox],[role=treeitem],[role=switch],summary,[role=checkbox],[role=radio],input[type=checkbox],input[type=radio]";
   function fieldLabel(node) {
     const ids = node.getAttribute("aria-labelledby");
     if (ids) {
-      const name = ids.trim().split(/\s+/).map(id => node.getRootNode().getElementById(id)?.innerText).filter(Boolean).join(" ");
+      const name = ids
+        .trim()
+        .split(/\s+/)
+        .map((id) => node.getRootNode().getElementById(id)?.innerText)
+        .filter(Boolean)
+        .join(" ");
       if (name) return name;
     }
     const source = node.labels?.[0];
     if (!source) return "";
     if (!source.contains(node)) return source.innerText;
     const copy = source.cloneNode(true);
-    copy
-      .querySelectorAll("input,textarea,select")
-      .forEach((element) => element.remove());
+    copy.querySelectorAll("input,textarea,select").forEach((element) => element.remove());
     return copy.textContent.trim();
   }
+  const sensitive = (node) =>
+    !!node &&
+    (node.type === "password" ||
+      /password|passwd|one.time|cc-|webauthn|mot.de.passe|secret|token|otp|credit|carte|card|iban|pin.?code|\bpin\b|passcode|cvv|cvc|cryptogram|security.?code|verification.?code|code.de.v.rification|code.unique|2fa|mfa|num.ro.de.carte|date.d.expiration|ccnum|ccnumber|ccexp|ccmonth|ccyear|auth.?code|code.de.s.curit/i.test(
+        [
+          node.autocomplete,
+          node.getAttribute("autocomplete"),
+          node.name,
+          node.id,
+          node.placeholder,
+          node.ariaLabel,
+          fieldLabel(node),
+        ].join(" "),
+      ));
+  const blocked = { error: "Sensitive field. Ask the user to enter it directly." };
   const editable = (node) =>
     ((node instanceof HTMLInputElement &&
-      ["text", "search", "url"].includes(node.type)) ||
+      ["text", "search", "url", "email", "tel", "number"].includes(node.type)) ||
       node instanceof HTMLTextAreaElement ||
-      (node instanceof HTMLSelectElement && !node.multiple)) &&
+      (node instanceof HTMLSelectElement && !node.multiple) ||
+      node.isContentEditable) &&
     !node.readOnly &&
-    (!node.autocomplete || ["off", "url"].includes(node.autocomplete)) &&
-    !/password|secret|token|otp|credit|card|iban|pin|passcode/i.test(
-      [
-        node.name,
-        node.id,
-        node.placeholder,
-        node.ariaLabel,
-        fieldLabel(node),
-      ].join(" "),
-    );
+    !sensitive(node);
   const label = (node) =>
     (
       node.ariaLabel ||
       fieldLabel(node) ||
+      (node.matches("input[type=button],input[type=submit]") && node.value) ||
       (node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement
         ? node.name
         : node.innerText) ||
@@ -107,33 +122,84 @@ export function stepInPage(step, origin, session) {
     }
   }
   const toggle = "input[type=checkbox],input[type=radio]";
-  const disabled = node => node.matches(":disabled") || node.closest('[aria-disabled="true"],[inert]');
-  const checked = node => node.matches(toggle) ? (node.indeterminate ? "mixed" : String(node.checked)) : node.getAttribute("aria-checked");
+  const disabled = (node) =>
+    node.matches(":disabled") || node.closest('[aria-disabled="true"],[inert]');
+  const checked = (node) =>
+    node.matches(toggle)
+      ? node.indeterminate
+        ? "mixed"
+        : String(node.checked)
+      : node.getAttribute("aria-checked");
+  const input =
+    "input,textarea,select,[contenteditable]:not([contenteditable=false]),[role=textbox]";
+  const redacted = (node) => node.matches(input) && sensitive(node);
+  function safeText() {
+    const walker = document.createTreeWalker(
+      document.body || document.documentElement,
+      NodeFilter.SHOW_TEXT,
+    );
+    let result = "",
+      n,
+      count = 0;
+    while ((n = walker.nextNode()) && result.length < 8000 && count++ < 20000) {
+      const parent = n.parentElement;
+      if (
+        !parent ||
+        parent.closest(
+          "script,style,noscript,template,textarea,select,[hidden],[aria-hidden=true],[contenteditable],[role=textbox]",
+        ) ||
+        !parent.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+      )
+        continue;
+      const t = n.textContent.trim();
+      if (t) result += t + " ";
+    }
+    return result.slice(0, 8000);
+  }
+  if (step.mode === "text") return { text: safeText() };
+  if (step.mode === "capture") {
+    for (const node of find(document, input))
+      if (redacted(node) && node.getClientRects().length) return blocked;
+    return { ok: true };
+  }
   if (step.action === "snapshot") {
     const refs = new Map();
     globalThis.companion = { session, refs };
     const items = [];
-    for (const node of find(document,
-      buttons + ",input,select,textarea",
-    )) {
+    for (const node of find(document, buttons + "," + input)) {
       if (
         node.parentElement?.closest("button,a[href]") &&
         !node.matches("button,a[href],input,textarea,select")
       )
         continue;
-      if (!visible(node) || disabled(node))
+      if (!visible(node) || disabled(node)) continue;
+      if (
+        node.matches(input) &&
+        !editable(node) &&
+        !node.matches(toggle) &&
+        !node.matches("input[type=button],input[type=submit],input[type=file]") &&
+        !redacted(node)
+      )
         continue;
-      if (node.matches("input,select,textarea") && !editable(node) && !node.matches(toggle)) continue;
       const ref = crypto.randomUUID();
-      refs.set(ref, { node, label: label(node), checked: checked(node), type: node.type, role: node.role, href: node.href });
+      if (redacted(node)) {
+        refs.set(ref, { node, blocked: true });
+        items.push({ ref, type: "sensitive", label: "User input required" });
+        if (items.length === 120) break;
+        continue;
+      }
+      refs.set(ref, {
+        node,
+        expanded: node.ariaExpanded,
+        label: label(node),
+        checked: checked(node),
+        type: node.type,
+        role: node.role,
+        href: node.href,
+      });
       if (node instanceof HTMLSelectElement) {
         const options = Array.from(node.options)
-          .filter(
-            (o) =>
-              !o.matches(":disabled") &&
-              !o.hidden &&
-              !o.closest("optgroup[hidden]"),
-          )
+          .filter((o) => !o.matches(":disabled") && !o.hidden && !o.closest("optgroup[hidden]"))
           .slice(0, 60)
           .map((o) => o.label.slice(0, 100));
         items.push({ ref, label: label(node), type: "select", options });
@@ -144,36 +210,48 @@ export function stepInPage(step, origin, session) {
           ...(node.hasAttribute("aria-expanded")
             ? { expanded: node.getAttribute("aria-expanded") === "true" }
             : {}),
-          ...(checked(node) !== null ? {checked: checked(node)} : {}),
-          ...(node.hasAttribute("aria-selected") ? {selected: node.ariaSelected === "true"} : {}),
-          type: node.matches(toggle) ? node.type : editable(node)
-            ? "text"
-            : node.getAttribute("role") || node.localName,
+          ...(checked(node) !== null ? { checked: checked(node) } : {}),
+          ...(node.hasAttribute("aria-selected") ? { selected: node.ariaSelected === "true" } : {}),
+          type:
+            node.type === "file"
+              ? "file"
+              : node.matches(toggle)
+                ? node.type
+                : editable(node)
+                  ? "text"
+                  : node.getAttribute("role") || node.localName,
         });
       }
       if (items.length === 120) break;
     }
-    return { origin, title: document.title.slice(0, 120), items };
+    return { origin, text: safeText(), title: document.title.slice(0, 120), items };
   }
   if (step.action === "scroll") {
     const sign = step.direction === "up" ? -1 : 1;
-    const canScroll = el => el.scrollHeight > el.clientHeight + 1 &&
+    const canScroll = (el) =>
+      el.scrollHeight > el.clientHeight + 1 &&
       /auto|scroll/.test(getComputedStyle(el).overflowY) &&
       (sign < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1);
-    const popup = [...find(document, '[role=listbox],[role=menu],dialog[open],[role=dialog]')].reverse().find(visible);
+    const popup = [...find(document, "[role=listbox],[role=menu],dialog[open],[role=dialog]")]
+      .reverse()
+      .find(visible);
     const pool = popup ? [popup, ...find(popup, "*")] : [];
     let target = pool.find(canScroll);
-    if (!popup && !canScroll(document.scrollingElement || document.documentElement) &&
-        document.documentElement.scrollHeight <= innerHeight + 1) {
-      target = [...find(document, "main,section,div,ul,article")].filter(el => canScroll(el) && visible(el))
-        .sort((a,b) => b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight)[0];
+    if (
+      !popup &&
+      !canScroll(document.scrollingElement || document.documentElement) &&
+      document.documentElement.scrollHeight <= innerHeight + 1
+    ) {
+      target = [...find(document, "main,section,div,ul,article")]
+        .filter((el) => canScroll(el) && visible(el))
+        .sort((a, b) => b.clientWidth * b.clientHeight - a.clientWidth * a.clientHeight)[0];
     }
     if (target) {
       const before = target.scrollTop;
-      target.scrollBy({top: sign * target.clientHeight * .8, behavior:"instant"});
+      target.scrollBy({ top: sign * target.clientHeight * 0.8, behavior: "instant" });
       return { scrolled: target.scrollTop !== before, container: true };
     }
-    if (popup) return {scrolled:false, container:true};
+    if (popup) return { scrolled: false, container: true };
     const before = scrollY;
     window.scrollBy({
       top: innerHeight * (step.direction === "up" ? -0.8 : 0.8),
@@ -183,27 +261,114 @@ export function stepInPage(step, origin, session) {
   }
   const state = globalThis.companion;
   const entry = state?.session === session && state.refs.get(step.ref);
-  const node = entry?.node;
+  let node = entry?.node;
+  if (step.mode === "after") {
+    if (!node) return { clicked: true };
+    if (node.matches(toggle)) return { clicked: true, checked: checked(node) };
+    if (entry.expanded != null && node.isConnected) {
+      if (entry.expanded === node.ariaExpanded)
+        return {
+          unchanged: true,
+          combo:
+            entry.expanded === "false" &&
+            node.matches("[role=combobox]") &&
+            document.activeElement === node,
+        };
+      return { clicked: true, expanded: node.ariaExpanded === "true" };
+    }
+    return { clicked: true };
+  }
+  if (step.mode === "focus" || step.mode === "point") {
+    const focus = step.mode === "focus";
+    if (!focus && (step.x < 0 || step.y < 0 || step.x >= innerWidth || step.y >= innerHeight))
+      return { error: "Outside viewport" };
+    node = focus ? document.activeElement : document.elementFromPoint(step.x, step.y);
+    while (node?.shadowRoot) {
+      const inner = focus
+        ? node.shadowRoot.activeElement
+        : node.shadowRoot.elementFromPoint(step.x, step.y);
+      if (!inner || inner === node) break;
+      node = inner;
+    }
+    if (!node) return { error: "No target" };
+    if (node.matches("iframe,frame")) return { frame: true };
+    const control = node.closest(buttons + "," + input + ",label,input[type=submit]");
+    if (control) node = control.control || control;
+  } else {
+    if (entry?.blocked || (node && redacted(node))) return blocked;
+    if (
+      !node?.isConnected ||
+      !visible(node) ||
+      label(node) !== entry.label ||
+      checked(node) !== entry.checked ||
+      node.type !== entry.type ||
+      node.role !== entry.role ||
+      node.href !== entry.href ||
+      disabled(node)
+    )
+      return { error: "Stale reference. Take another snapshot." };
+  }
+  if (redacted(node)) return blocked;
+  if (step.mode === "point" && entry && !entry.node.contains(node) && !node.contains(entry.node))
+    return { error: "Target moved. Take another snapshot." };
+  if (disabled(node)) return { error: "Disabled control" };
+  const submit = node.form?.querySelector?.(
+    "button:not([type]),button[type=submit],input[type=submit]",
+  );
+  const command = (el) =>
+    el
+      ? [
+          label(el),
+          el.title,
+          el.name,
+          el.id,
+          el.type === "submit" ? el.value : "",
+          el.getAttribute("aria-label"),
+        ].join(" ")
+      : "";
   if (
-    !node?.isConnected ||
-    !visible(node) ||
-    label(node) !== entry.label || checked(node) !== entry.checked ||
-    node.type !== entry.type || node.role !== entry.role || node.href !== entry.href ||
-    disabled(node)
+    !step.confirm &&
+    ["click", "rightClick", "doubleClick", "drag", "key"].includes(step.action) &&
+    /pay|buy|purchase|order now|checkout|delete|remove|transfer|send money|payer|acheter|achat|paiement|commander|supprimer|effacer|virer|virement|transf.rer|envoyer de l.argent/i.test(
+      command(node) + " " + (step.key === "Enter" ? command(submit) : ""),
+    )
   )
-    return { error: "Stale reference. Take another snapshot." };
+    return { error: "Obtain the user’s approval for this action first, then set confirm:true." };
+  if (step.mode === "focus") {
+    if (step.action === "type" && (!editable(node) || node.matches("select")))
+      return { error: "Focus an ordinary text field first" };
+    return { ok: true };
+  }
+  if (step.mode === "point" || step.mode === "target") {
+    if (node.type === "file") return { error: "Use upload with an explicit server file" };
+    const link = node.closest("a[href]");
+    if (link?.hasAttribute("download")) return { error: "Download links are not supported" };
+    const rect = node.getBoundingClientRect();
+    return {
+      x: (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2,
+      y: (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2,
+      href:
+        link?.href ||
+        (node.form && node.type === "submit" ? node.formAction || node.form.action : undefined),
+      menu: entry?.expanded != null,
+      toggle: node.matches(toggle),
+    };
+  }
+  if (step.action === "upload") {
+    if (node.type !== "file" || node.webkitdirectory)
+      return { error: "Choose a visible file input" };
+    const bytes = Uint8Array.from(atob(step.data), (c) => c.charCodeAt(0));
+    const store = new DataTransfer();
+    store.items.add(new File([bytes], step.file));
+    node.files = store.files;
+    node.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+    return { uploaded: true };
+  }
   if (step.action === "inspect") {
     const { x, y, width, height } = node.getBoundingClientRect();
-    const {
-      display,
-      position,
-      color,
-      backgroundColor,
-      fontSize,
-      fontWeight,
-      padding,
-      margin,
-    } = getComputedStyle(node);
+    const { display, position, color, backgroundColor, fontSize, fontWeight, padding, margin } =
+      getComputedStyle(node);
     return {
       tag: node.localName,
       rect: { x, y, width, height },
@@ -217,7 +382,9 @@ export function stepInPage(step, origin, session) {
       margin,
     };
   }
-  if (step.action === "fill" && editable(node)) {
+  if ((step.action === "fill" || step.action === "select") && editable(node)) {
+    if (step.action === "select" && !(node instanceof HTMLSelectElement))
+      return { error: "Use click for ARIA options" };
     if (node instanceof HTMLSelectElement) {
       const matches = Array.from(node.options).filter(
         (o) =>
@@ -226,132 +393,26 @@ export function stepInPage(step, origin, session) {
           !o.hidden &&
           !o.closest("optgroup[hidden]"),
       );
-      if (matches.length !== 1)
-        return { error: "Choose one unique enabled option by exact label" };
+      if (matches.length !== 1) return { error: "Choose one unique enabled option by exact label" };
+      if (step.mode === "verify")
+        return node.selectedOptions[0]?.label === step.text
+          ? { filled: true }
+          : { error: "Selection rejected" };
       node.selectedIndex = matches[0].index;
     } else {
-      const proto =
-        node instanceof HTMLTextAreaElement
-          ? HTMLTextAreaElement.prototype
-          : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, "value").set.call(node, step.text);
+      if (step.mode === "verify")
+        return (node.isContentEditable ? node.innerText : node.value) === step.text
+          ? { filled: true }
+          : { error: "Field rejected or reformatted the value. Check before retrying." };
+      node.focus({ preventScroll: true });
+      if (node.getRootNode().activeElement !== node || redacted(node)) return blocked;
+      if (node.isContentEditable) document.getSelection().selectAllChildren(node);
+      else node.select();
+      return { insert: true };
     }
     node.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     node.dispatchEvent(new Event("change", { bubbles: true }));
-    const applied = () => node instanceof HTMLSelectElement
-      ? node.selectedOptions[0]?.label === step.text : node.value === step.text;
-    return new Promise(resolve => setTimeout(() => resolve(node.isConnected && applied()
-      ? { filled: true } : {error: "Field rejected or reformatted the value. Check before retrying."}), 75));
-  }
-  if (
-    step.action === "click" &&
-    node.matches(buttons) &&
-    (!node.matches("input,textarea,select") || node.matches(toggle))
-  ) {
-    if (node.matches(toggle)) {
-      if (node.closest("a[href],button")) return {error:"Nested control"};
-      node.click();
-      return {clicked:true, checked:checked(node)};
-    }
-    const baseTarget =
-      document.querySelector("base[target]")?.target || "_self";
-    const allowed = (url, target) => {
-      const destination = new URL(url, location.href);
-      return (
-        destination.origin === origin &&
-        ["http:", "https:"].includes(destination.protocol) &&
-        (target || baseTarget).toLowerCase() === "_self"
-      );
-    };
-    const link = node.closest("a[href]");
-    if (
-      link &&
-      (!(link instanceof HTMLAnchorElement) ||
-        link.hasAttribute("download") ||
-        !allowed(link.href, link.target))
-    )
-      return { error: "Link leaves the shared tab or site" };
-    const button = node.closest("button");
-    if (button?.form && button.type === "submit") {
-      // A form field named "action" or "getAttribute" can shadow the form's own properties.
-      const action = Object.getOwnPropertyDescriptor(
-        HTMLFormElement.prototype,
-        "action",
-      ).get;
-      const url = button.hasAttribute("formaction")
-        ? button.formAction
-        : action.call(button.form);
-      const target =
-        button.getAttribute("formtarget") ??
-        Element.prototype.getAttribute.call(button.form, "target");
-      if (!allowed(url, target))
-        return { error: "Form leaves the shared tab or site" };
-    }
-    if (
-      node.matches(
-        '[aria-haspopup="menu"],[aria-haspopup="listbox"],[role=combobox]',
-      )
-    ) {
-      // Some controls toggle on both pointerdown and click. Never send
-      // both in one turn: framework state can be committed asynchronously.
-      const before = node.getAttribute("aria-expanded");
-      node.click();
-      if (before === null) return { clicked: true };
-      return (async () => {
-        const changed = () => node.getAttribute("aria-expanded") !== before;
-        const settle = () => new Promise((resolve) => setTimeout(resolve, 120));
-        await settle();
-        if (changed()) return { clicked: true, expanded: before === "false" };
-        if (
-          globalThis.companion?.session === session &&
-          before === "false" &&
-          node.isConnected &&
-          visible(node) &&
-          node.matches("[role=combobox]") &&
-          !disabled(node) &&
-          label(node) === entry.label &&
-          !node.closest("a[href]")
-        ) {
-          // A closed select may only respond to keyboard navigation.
-          node.focus({ preventScroll: true });
-          if (!changed() && document.activeElement === node) {
-            node.dispatchEvent(
-              new KeyboardEvent("keydown", {
-                key: "ArrowDown",
-                code: "ArrowDown",
-                bubbles: true,
-                cancelable: true,
-              }),
-            );
-          }
-          await settle();
-          if (changed()) return { clicked: true, expanded: true };
-        }
-        return { error: "Menu state did not change. Take another snapshot." };
-      })();
-    }
-    if (
-      node.matches(
-        "[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox]",
-      )
-    ) {
-      // Menus such as Radix commit on pointerup rather than click.
-      for (const type of ["pointerdown", "pointerup"]) {
-        node.dispatchEvent(
-          new PointerEvent(type, {
-            bubbles: true,
-            cancelable: true,
-            pointerType: "mouse",
-            isPrimary: true,
-            button: 0,
-            buttons: type === "pointerdown" ? 1 : 0,
-          }),
-        );
-        if (!node.isConnected || !visible(node)) return { clicked: true };
-      }
-    }
-    node.click();
-    return { clicked: true };
+    return { filled: true };
   }
   return { error: "Unsupported control" };
 }
@@ -366,12 +427,31 @@ export function markActivity(origin, session, action, until) {
   old?.remove();
   if (!action || until <= Date.now()) return;
   const host = document.createElement("div");
-  host.style.cssText = "all:initial!important;position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483647!important";
-  const root = host.attachShadow({mode:"closed"});
+  host.style.cssText =
+    "all:initial!important;position:fixed!important;inset:0!important;pointer-events:none!important;z-index:2147483647!important";
+  const root = host.attachShadow({ mode: "closed" });
   const fr = navigator.language.startsWith("fr");
   const names = fr
-    ? {idle:"Partage actif",snapshot:"Lecture",click:"Clic",fill:"Saisie",scroll:"Défilement",inspect:"Inspection",diagnostics:"Diagnostic",screenshot:"Capture"}
-    : {idle:"Sharing",snapshot:"Reading",click:"Clicking",fill:"Typing",scroll:"Scrolling",inspect:"Inspecting",diagnostics:"Diagnostics",screenshot:"Capturing"};
+    ? {
+        idle: "Partage actif",
+        snapshot: "Lecture",
+        click: "Clic",
+        fill: "Saisie",
+        scroll: "Défilement",
+        inspect: "Inspection",
+        diagnostics: "Diagnostic",
+        screenshot: "Capture",
+      }
+    : {
+        idle: "Sharing",
+        snapshot: "Reading",
+        click: "Clicking",
+        fill: "Typing",
+        scroll: "Scrolling",
+        inspect: "Inspecting",
+        diagnostics: "Diagnostics",
+        screenshot: "Capturing",
+      };
   const style = document.createElement("style");
   style.textContent = `
     aside{position:fixed;inset:0;box-shadow:inset 0 0 0 3px #6854ec;pointer-events:none}
@@ -389,37 +469,40 @@ export function markActivity(origin, session, action, until) {
     .idle section{background:#26243b}
     @media(prefers-color-scheme:dark){aside{box-shadow:inset 0 0 0 3px #ad9fff}section{background:#5440c9}}
   `;
-  const frame = document.createElement("aside"), bar = document.createElement("section");
+  const frame = document.createElement("aside"),
+    bar = document.createElement("section");
   const status = document.createElement("span");
-  status.setAttribute("role","status");
+  status.setAttribute("role", "status");
   bar.append("T3", status);
   function control(name, fn) {
     const button = document.createElement("button");
-    button.type="button";
-    button.title=button.ariaLabel=name;
-    button.onclick = event => { if(event.isTrusted) fn(); };
+    button.type = "button";
+    button.title = button.ariaLabel = name;
+    button.onclick = (event) => {
+      if (event.isTrusted) fn();
+    };
     bar.append(button);
   }
   control(fr ? "Déplacer" : "Move", () => bar.classList.toggle("bottom"));
   control(fr ? "Arrêter le partage" : "Stop sharing", () => {
     globalThis.companion = undefined;
-    chrome.runtime.sendMessage({action:"stopFromTab",session}).catch(remove);
+    globalThis.stopCompanion(session);
   });
   frame.append(bar);
-  root.append(style,frame);
+  root.append(style, frame);
   document.documentElement.append(host);
   function update(key) {
-    status.textContent = names[key] || names.idle;
-    frame.classList.toggle("idle",key==="idle");
+    status.textContent = names[key] || (fr ? "En cours" : "Working");
+    frame.classList.toggle("idle", key === "idle");
   }
   function remove() {
     host.remove();
     clearTimeout(timer);
-    window.removeEventListener("pagehide",remove);
+    window.removeEventListener("pagehide", remove);
     if (globalThis.companionActivity?.host === host) delete globalThis.companionActivity;
   }
-  const timer = setTimeout(remove, until-Date.now());
-  window.addEventListener("pagehide",remove);
-  globalThis.companionActivity = {host, session, update, remove};
+  const timer = setTimeout(remove, Math.min(2147483647, until - Date.now()));
+  window.addEventListener("pagehide", remove);
+  globalThis.companionActivity = { host, session, update, remove };
   update(action);
 }

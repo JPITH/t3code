@@ -1,10 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Browser Companion for T3 Code (community)",
-  "version": "0.3.0",
-  "minimum_chrome_version": "116",
-  "permissions": ["activeTab", "scripting", "tabGroups", "tabCapture", "offscreen"],
-  "devtools_page": "devtools.html",
+  "version": "0.4.0",
+  "minimum_chrome_version": "125",
+  "permissions": ["debugger", "tabs", "tabGroups", "webNavigation", "storage", "alarms"],
   "background": { "service_worker": "worker.js", "type": "module" },
   "icons": { "64": "icon.png" },
   "action": {

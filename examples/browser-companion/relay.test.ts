@@ -2,6 +2,7 @@ import { test, expect } from "bun:test";
 import { readDownload } from "./send-download";
 import {
   linkSync,
+  lstatSync,
   mkdirSync,
   symlinkSync,
   truncateSync,
@@ -14,6 +15,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { channel, keyFor, proof, random, verify, webURL } from "./extension/security.js";
 import { validate } from "./protocol";
 
 test("the executor accepts only bounded, ordered browser operations", () => {
@@ -37,20 +39,72 @@ test("the executor accepts only bounded, ordered browser operations", () => {
   ).not.toThrow();
 });
 
-test("two MCP sessions cannot use the same grant, even after release", async () => {
+test("public URLs only, bounded waits, strict keys, coordinates and upload limits", () => {
+  for (const raw of [
+    "brave://settings",
+    "chrome://version",
+    "file:///etc/hosts",
+    "chrome-extension://abc/x",
+    "data:,foo",
+    "javascript:void(0)",
+    "http://localhost.",
+    "http://test.localhost",
+    "http://127.1",
+    "http://2130706433",
+    "http://0x7f000001",
+    "http://[::1]",
+    "http://[::ffff:7f00:1]",
+    "http://[fe80::a]",
+    "http://[fd00::2]",
+    "http://192.168.0.4",
+    "http://172.31.0.1",
+    "http://10.1.2.3",
+    "http://100.64.1.1",
+    "http://169.254.169.254",
+    "http://printer.local",
+    "https://user:pass@example.com/",
+  ]) {
+    expect(webURL(raw)).toBe(false);
+    expect(() => validate([{ action: "navigate", url: raw }])).toThrow();
+  }
+  expect(webURL("https://example.com")).toBe(true);
+  for (const s of [
+    { action: "key", key: "Ctrl+V" },
+    { action: "wait", ms: 0 },
+    { action: "wait", ms: 10001 },
+    { action: "wait", ms: 5, text: "x" },
+    { action: "click", x: 4 },
+    { action: "click", x: 4, y: 5, ref: crypto.randomUUID() },
+    { action: "click", ref: crypto.randomUUID(), confirm: 1 },
+    { action: "upload", ref: crypto.randomUUID(), data: "test" },
+  ])
+    expect(() => validate([s])).toThrow();
+  expect(() =>
+    validate([
+      { action: "click", x: 0, y: 100, confirm: true },
+      { action: "wait", text: "Done" },
+    ]),
+  ).not.toThrow();
+});
+test("private socket, mutual authentication, replay rejection and connection isolation", async () => {
   const home = mkdtempSync(join(tmpdir(), "companion-"));
   const start = (file: string) =>
     spawn(process.execPath, [file], {
       cwd: import.meta.dir,
       env: { ...process.env, HOME: home, COMPANION_PORT: "0" },
     });
-  const relay = start("relay.ts");
-  const children = [relay];
-  let browser: WebSocket | undefined;
+  const relay = start("relay.ts"),
+    children = [relay];
+  const origin = "chrome-extension://" + "a".repeat(32);
   try {
     const [line] = await once(relay.stdout, "data");
     const port = Number(String(line).trim().split(" ").at(-1));
     expect(port).toBeGreaterThan(0);
+    const url = "ws://127.0.0.1:" + port + "/browser";
+    expect(
+      (await fetch(url.replace("ws:", "http:"), { headers: { Origin: "https://example.com" } }))
+        .status,
+    ).toBe(403);
     const connect = () => {
       const proc = start("mcp.ts");
       children.push(proc);
@@ -70,36 +124,72 @@ test("two MCP sessions cannot use the same grant, even after release", async () 
     };
     const alice = connect(),
       bob = connect();
-    browser = new WebSocket("ws://127.0.0.1:" + port + "/browser", {
-      headers: { Origin: "chrome-extension://" + "a".repeat(32) },
-    });
-    const message = () =>
-      new Promise<any>((resolve) =>
-        browser!.addEventListener("message", (e) => resolve(JSON.parse(String(e.data))), {
-          once: true,
-        }),
+    const id = random(),
+      secret = random(),
+      key = await keyFor(secret);
+    const connectWs = async () => {
+      const ws = new WebSocket(url, { headers: { Origin: origin } });
+      await once(ws, "open");
+      return ws;
+    };
+    const message = (ws: WebSocket) =>
+      new Promise<{ body: string; mac: string; challenge: string }>((resolve) =>
+        ws.addEventListener("message", (e) => resolve(JSON.parse(String(e.data))), { once: true }),
       );
-    await once(browser, "open");
-    const ready = message();
-    browser.send(JSON.stringify({ type: "hello", name: "Chrome" }));
-    const args = { browser: (await ready).id };
-    const requested = message();
-    const { group } = await alice("browser_request", args);
-    expect((await requested).label).toBe(group);
-    const batch = { ...args, steps: [{ action: "snapshot" }] };
+    const hello = { type: "hello", id, nonce: random(), name: "Brave" };
+    const ws = await connectWs();
+    const challenge = message(ws);
+    ws.send(JSON.stringify({ ...hello, secret }));
+    const answer = await challenge,
+      transcript = [id, hello.nonce, answer.challenge, origin];
+    expect(await verify(key, transcript, "relay", answer.mac)).toBe(true);
+    expect(await verify(await keyFor(random()), transcript, "relay", answer.mac)).toBe(false);
+    expect(await alice("browser_list")).toEqual([]);
+    const auth = {
+      type: "auth",
+      paused: false,
+      mac: await proof(key, transcript, ["browser", false]),
+    };
+    const link = channel(ws, key, transcript, "browser");
+    const ready = message(ws);
+    ws.send(JSON.stringify(auth));
+    expect(await link.read(await ready)).toEqual({ type: "ready" });
+    const dir = join(home, ".browser-companion");
+    expect(lstatSync(dir).mode & 0o777).toBe(0o700);
+    expect(lstatSync(join(dir, "pair.json")).mode & 0o777).toBe(0o600);
+    expect(lstatSync(join(dir, "agent.sock")).mode & 0o077).toBe(0);
+    const fake = await connectWs();
+    const closed = once(fake, "close");
+    fake.send(JSON.stringify({ ...hello, id: random(), secret: random() }));
+    await closed;
+    const replay = await connectWs(),
+      second = message(replay);
+    replay.send(JSON.stringify(hello));
+    expect((await second).challenge).not.toBe(answer.challenge);
+    const rejected = once(replay, "close");
+    replay.send(JSON.stringify(auth));
+    await rejected;
+    const args = { browser: id, task: "example" };
+    const requested = message(ws);
+    await alice("browser_request", { ...args, url: "https://example.com" });
+    const { group } = await link.read(await requested);
+    const batch = { ...args, tab: 9, steps: [{ action: "snapshot" }] };
     expect((await alice("browser_run", batch)).error).toBeDefined();
-    browser.send(JSON.stringify({ type: "approved", label: group }));
-    const request = message();
+    await link.send({ type: "tabs", group, tabs: [9] });
+    const pong = message(ws);
+    await link.send({ type: "ping" });
+    await link.read(await pong);
+    const request = message(ws);
     const run = alice("browser_run", batch);
-    const { id } = await request;
+    const call = await link.read(await request);
     expect((await bob("browser_run", batch)).error).toBeDefined();
     expect((await bob("browser_release", args)).error).toBeDefined();
-    browser.send(JSON.stringify({ type: "result", id, label: group, results: [] }));
+    await link.send({ type: "result", id: call.id, group, result: { results: [] } });
     expect(await run).toEqual({ results: [] });
     await alice("browser_release", args);
     expect((await alice("browser_run", batch)).error).toBeDefined();
+    ws.close();
   } finally {
-    browser?.close();
     for (const proc of children) proc.kill();
     rmSync(home, { recursive: true, force: true });
   }
