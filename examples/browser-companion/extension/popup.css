@@ -139,3 +139,37 @@ small {
   opacity: 0.7;
   cursor: default;
 }
+#files:not(:empty) {
+  border-top: 1px solid var(--soft);
+  margin-top: 13px;
+  padding-top: 5px;
+}
+#files article {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-height: 44px;
+}
+#files article div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+#files small {
+  margin: 0;
+  text-align: right;
+  max-width: 60%;
+}
+.name {
+  flex: 1;
+  min-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+small.done {
+  color: light-dark(#0c6b47, #7fdcb4);
+}
+small.error {
+  color: var(--danger);
+}

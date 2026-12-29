@@ -1,0 +1,260 @@
+import { webURL } from "./security.js";
+
+// Files the user sends or an agent's tab downloads. Only downloads known to the browser are ever read.
+const maxFile = 500 * 1024 * 1024;
+const chunkSize = 768 * 1024;
+const jobs = new Map();
+const waiting = new Map();
+const quiet = () => {};
+let hooks,
+  sending = false,
+  flash = "",
+  timer;
+
+export function toBase64(bytes) {
+  if (bytes.toBase64) return bytes.toBase64();
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 32768)
+    text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(text);
+}
+export const fromBase64 = (text) =>
+  Uint8Array.fromBase64?.(text) ?? Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+
+export function fileURL(path) {
+  const parts = path.split(/[\\/]/).map((part, i) => (i === 0 ? part : encodeURIComponent(part)));
+  // A network folder starts with two separators, a Windows drive has none, a Unix path has one.
+  return path.startsWith("\\\\")
+    ? "file:" + parts.join("/")
+    : "file://" + (parts[0] ? "/" : "") + parts.join("/");
+}
+export function setup(options) {
+  hooks = options;
+}
+export async function restore() {
+  const { jobs: saved = [] } = await chrome.storage.session.get("jobs");
+  for (const job of saved) {
+    if (job.state === "sending") job.state = "queued";
+    jobs.set(job.id, job);
+    if (job.state === "download") void settle(job);
+  }
+}
+function changed(job) {
+  if (job?.state === "done" || job?.state === "error") {
+    flash = job.state === "done" ? "✓" : "!";
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      flash = "";
+      hooks.changed();
+    }, 6000);
+  }
+  for (const id of jobs.keys())
+    if (jobs.size > 20 && ["done", "error"].includes(jobs.get(id).state)) jobs.delete(id);
+  void chrome.storage.session.set({ jobs: [...jobs.values()] });
+  hooks.changed();
+}
+function finish(job, state, error) {
+  job.state = state;
+  job.error = error;
+  changed(job);
+}
+export const badge = () =>
+  [...jobs.values()].some((j) => ["download", "queued", "sending"].includes(j.state)) ? "↑" : flash;
+const percent = (j) => Math.floor((100 * (j.sent ?? 0)) / (j.size || 1));
+export const list = (match = () => true) =>
+  [...jobs.values()].filter(match).map((j) => ({
+    download: j.download,
+    name: j.name,
+    state: j.state,
+    ...(j.state === "sending" ? { percent: percent(j) } : {}),
+    ...(j.path ? { path: j.path } : {}),
+    ...(j.error ? { error: j.error } : {}),
+    ...(j.warning ? { warning: j.warning } : {}),
+  }));
+function add(job) {
+  const entry = { id: crypto.randomUUID(), state: "download", tries: 0, ...job };
+  jobs.set(entry.id, entry);
+  changed(entry);
+  return entry;
+}
+async function settle(job) {
+  const [item] = await chrome.downloads.search({ id: job.download });
+  if (job.state !== "download") return;
+  if (!item) return finish(job, "error", "Download removed");
+  job.name = item.filename.split(/[\\/]/).at(-1) || job.name;
+  job.size = Math.max(item.fileSize, item.totalBytes, 0);
+  if (item.state === "interrupted") return finish(job, "error", "Download failed: " + item.error);
+  if (item.state === "complete") {
+    job.state = "queued";
+    delete job.warning;
+  } else if (!["safe", "accepted"].includes(item.danger))
+    job.warning = "The browser is asking the user to confirm this download";
+  changed(job);
+  void pump();
+}
+// The user chose this link or media, so it may need their session. The local copy is only a stopover.
+export async function sendLink(url) {
+  if (!/^(https?|data|blob):/i.test(url ?? "")) throw Error("Unsupported link");
+  const job = add({ name: url.slice(0, 80), remove: true, source: url.startsWith("http") ? url : "" });
+  try {
+    job.download = await chrome.downloads.download({ url, saveAs: false });
+    await settle(job);
+  } catch (error) {
+    finish(job, "error", String(error?.message ?? error));
+  }
+}
+export async function sendDownload(download) {
+  const [item] = await chrome.downloads.search({ id: download });
+  if (item?.state !== "complete" || !item.exists) throw Error("Download unavailable");
+  for (const j of jobs.values())
+    if (j.download === download) {
+      if (["download", "queued", "sending"].includes(j.state)) return;
+      jobs.delete(j.id);
+    }
+  await settle(add({ download, name: "" }));
+}
+// A download started by a page in an agent's tab. The browser reports the tab and the final URL.
+export async function adopt(url, { group, keep, allowed }) {
+  for (let i = 0; i < 40; i++) {
+    const items = await chrome.downloads.search({ orderBy: ["-startTime"], limit: 20 });
+    const item = items.find(
+      (item) =>
+        (item.finalUrl === url || item.url === url) &&
+        Date.now() - Date.parse(item.startTime) < 30000 &&
+        ![...jobs.values()].some((j) => j.download === item.id),
+    );
+    if (item) {
+      const job = add({ download: item.id, group, name: "", remove: !keep });
+      const real = url.replace(/^blob:/, "");
+      if (!/^data:/.test(url) && !(webURL(real) && (await allowed(real)))) {
+        await chrome.downloads.cancel(item.id).catch(quiet);
+        return finish(job, "error", "Blocked address");
+      }
+      return settle(job);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+export async function idle(group, ms) {
+  const end = Date.now() + ms;
+  const busy = () =>
+    [...jobs.values()].some(
+      (j) => j.group === group && !j.warning && ["download", "queued", "sending"].includes(j.state),
+    );
+  while (busy() && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 60));
+}
+export function receive(msg) {
+  waiting.get(msg.id)?.(msg);
+}
+export function interrupt() {
+  for (const wake of [...waiting.values()]) wake({ lost: true });
+}
+async function transfer(job) {
+  const [item] = await chrome.downloads.search({ id: job.download });
+  if (item?.state !== "complete") throw Error("Download unavailable");
+  if (item.fileSize > maxFile) throw Error("File larger than 500 MB");
+  const response = await fetch(fileURL(item.filename)).catch(() => {
+    throw Error("File unreadable. Turn on “Allow access to file URLs” in the extension details.");
+  });
+  job.size = item.fileSize;
+  job.sent = 0;
+  let answer, wake;
+  waiting.set(job.id, (msg) => {
+    if (!answer?.error && !answer?.lost && !answer?.path) answer = msg;
+    wake?.();
+  });
+  const reply = async (done) => {
+    const end = Date.now() + 60000;
+    while (!done()) {
+      if (answer?.error) throw Error(answer.error);
+      if (answer?.lost || Date.now() > end) throw Object.assign(Error("Connection lost"), { retry: true });
+      await new Promise((resolve) => {
+        const limit = setTimeout(resolve, 1000);
+        wake = () => {
+          clearTimeout(limit);
+          resolve();
+        };
+      });
+    }
+  };
+  const reader = response.body.getReader();
+  try {
+    const { id, name, group, source, size } = job;
+    void hooks.send({ type: "file", id, name, size, group, source });
+    await reply(() => answer?.offset === 0 || answer?.path);
+    if (answer.path) return answer.path;
+    let buffer = new Uint8Array(chunkSize),
+      used = 0,
+      offset = 0;
+    const flush = async (last) => {
+      const data = toBase64(buffer.subarray(0, used));
+      void hooks.send({ type: "chunk", id, offset, data, last });
+      offset += used;
+      used = 0;
+      // Keep the shared connection responsive for commands while a large file goes through.
+      await reply(() => {
+        job.sent = answer.offset;
+        return last ? answer.path : offset - answer.offset <= 3 * chunkSize;
+      });
+    };
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (let at = 0; at < value.length; ) {
+        if (used === chunkSize) await flush(false);
+        const count = Math.min(value.length - at, chunkSize - used);
+        buffer.set(value.subarray(at, at + count), used);
+        used += count;
+        at += count;
+      }
+    }
+    await flush(true);
+    return answer.path;
+  } finally {
+    waiting.delete(job.id);
+    void reader.cancel().catch(quiet);
+  }
+}
+export async function pump() {
+  if (sending) return;
+  sending = true;
+  try {
+    for (let job; hooks.online() && (job = [...jobs.values()].find((j) => j.state === "queued")); ) {
+      job.state = "sending";
+      changed(job);
+      try {
+        job.path = await transfer(job);
+        if (job.remove) {
+          await chrome.downloads.removeFile(job.download).catch(quiet);
+          await chrome.downloads.erase({ id: job.download }).catch(quiet);
+        }
+        finish(job, "done");
+      } catch (error) {
+        if (error.retry && ++job.tries < 5) {
+          job.state = "queued";
+          changed(job);
+          if (hooks.online()) await new Promise((resolve) => setTimeout(resolve, 1000));
+        } else finish(job, "error", error.message);
+      }
+    }
+  } finally {
+    sending = false;
+  }
+}
+chrome.downloads.onChanged.addListener(async ({ id }) => {
+  await hooks.initialized();
+  for (const job of jobs.values()) if (job.download === id && job.state === "download") void settle(job);
+});
+// Recent downloads for the popup, with the state of each transfer.
+export async function recent() {
+  const items = await chrome.downloads.search({ orderBy: ["-startTime"], limit: 12 });
+  const known = list();
+  const rows = known.filter((j) => !items.some((i) => i.id === j.download) || j.state !== "done");
+  for (const item of items) {
+    if (item.state !== "complete" || !item.exists || rows.some((j) => j.download === item.id)) continue;
+    const job = known.find((j) => j.download === item.id);
+    rows.push({ name: item.filename.split(/[\\/]/).at(-1), ...job, download: item.id, size: item.fileSize });
+  }
+  const order = (j) => (["download", "queued", "sending"].includes(j.state) ? 0 : 1);
+  return rows.sort((a, b) => order(a) - order(b) || (b.download ?? 1e9) - (a.download ?? 1e9)).slice(0, 5);
+}

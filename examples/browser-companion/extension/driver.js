@@ -1,4 +1,5 @@
-import { markActivity, stepInPage } from "./page.js";
+import { markActivity, receivePart, registerPicker, stepInPage } from "./page.js";
+import { toBase64 } from "./transfers.js";
 import { fixture, publicAddress, webURL } from "./security.js";
 
 export class ActionError extends Error {}
@@ -60,9 +61,14 @@ export async function enable(g, sessionId) {
   if (!sessionId) {
     // Chromium drops mouse and key events sent to a hidden tab unless it emulates focus.
     await cdp(g, "Emulation.setFocusEmulationEnabled", { enabled: true });
+    // A native file dialog would open on the user's screen. The agent answers it with upload instead.
+    await cdp(g, "Page.setInterceptFileChooserDialog", { enabled: true });
     await cdp(g, "Runtime.enable");
     await cdp(g, "Runtime.addBinding", { name: "stopCompanion", executionContextName: worldName });
-  } else g.sessions.add(sessionId);
+  } else {
+    g.sessions.add(sessionId);
+    await cdp(g, "Page.setInterceptFileChooserDialog", { enabled: true }, sessionId).catch(() => {});
+  }
 }
 export async function event(g, source, method, p, stop) {
   if (method === "Runtime.bindingCalled" && p.name === "stopCompanion" && p.payload === g.session)
@@ -70,6 +76,12 @@ export async function event(g, source, method, p, stop) {
   if (method === "Target.attachedToTarget" && p.targetInfo.type === "iframe")
     await enable(g, p.sessionId);
   if (method === "Target.detachedFromTarget") g.sessions.delete(p.sessionId);
+  if (method === "Page.fileChooserOpened" && p.backendNodeId)
+    g.picker = { node: p.backendNodeId, frame: p.frameId };
+  if (method === "Page.downloadWillBegin") {
+    g.download = Date.now();
+    g.downloading(p.url);
+  }
   if (method === "Fetch.requestPaused") {
     const allowed = await g.allowed(p.request.url);
     await cdp(
@@ -83,6 +95,7 @@ export async function event(g, source, method, p, stop) {
   if (method === "Page.frameNavigated" && !source.sessionId && !p.frame.parentId) {
     g.main = p.frame.id;
     g.shot = null;
+    g.picker = null;
     g.refs.clear();
     g.responses = [];
     if (!webURL(p.frame.url) && !(g.starting && p.frame.url === "about:blank")) stop();
@@ -182,7 +195,14 @@ export async function detach(g) {
 async function navigate(g, s) {
   if (s.action === "navigate") {
     if (!webURL(s.url)) fail("Public HTTP(S) URL required");
+    g.download = 0;
     const result = await cdp(g, "Page.navigate", { url: s.url });
+    if (result.errorText) {
+      for (let i = 0; !g.download && i < 5; i++) await delay(g, 60);
+      if (g.download && g.starting)
+        fail("This address is a download. Its file will be listed by browser_files.");
+      if (g.download) return { origin: g.origin, download: true };
+    }
     if (result.errorText) fail("Navigation blocked or failed");
   } else if (s.action === "back") {
     const { entries, currentIndex } = await cdp(g, "Page.getNavigationHistory");
@@ -356,6 +376,42 @@ async function pointer(g, list, f, s) {
   if (result.unchanged) fail("Menu state did not change. Take another snapshot.");
   return result;
 }
+async function upload(g, list, { ref, file, blob }) {
+  let f = list.find((f) => f.id === (ref ? g.refs.get(ref) : g.picker?.frame));
+  if (!f)
+    fail(
+      ref
+        ? "Stale reference. Take another snapshot."
+        : "No file dialog is open. Click the site's upload button first, or pass a file field ref.",
+    );
+  if (!ref) {
+    const { object } = await cdp(
+      g,
+      "DOM.resolveNode",
+      { backendNodeId: g.picker.node, executionContextId: await context(g, f) },
+      f.sid,
+    );
+    ref = crypto.randomUUID();
+    await cdp(
+      g,
+      "Runtime.callFunctionOn",
+      {
+        objectId: object.objectId,
+        functionDeclaration: registerPicker.toString(),
+        arguments: [{ value: g.session }, { value: ref }],
+      },
+      f.sid,
+    );
+  }
+  const part = 3 * 1024 * 1024;
+  for (let at = 0, index = 0; at < blob.size || !index; at += part, index++) {
+    const bytes = new Uint8Array(await blob.slice(at, at + part).arrayBuffer());
+    await invoke(g, f, receivePart, [f.origin, g.session, index, toBase64(bytes)]);
+  }
+  const result = await page(g, f, { action: "upload", ref, file });
+  g.picker = null;
+  return result;
+}
 export async function execute(g, s) {
   await check(g, g.starting);
   if (["navigate", "back", "reload"].includes(s.action)) return navigate(g, s);
@@ -374,6 +430,7 @@ export async function execute(g, s) {
   }
   const list = await frames(g);
   const main = list[0];
+  if (s.action === "upload") return upload(g, list, s);
   const f = s.ref ? list.find((f) => f.id === g.refs.get(s.ref)) : main;
   if (!f) fail("Stale reference. Take another snapshot.");
   if (s.action === "snapshot") {

@@ -1,5 +1,6 @@
 import { channel, fixture, keyFor, proof, random, token, verify, webURL } from "./security.js";
 import { ActionError, check, delay, detach, enable, event, execute, marker } from "./driver.js";
+import * as transfers from "./transfers.js";
 
 const endpoint = "ws://127.0.0.1:18761/browser";
 const lookups = new Map();
@@ -19,6 +20,12 @@ let socket,
   log = [];
 const send = (message) => link?.send(message);
 const quiet = () => {};
+transfers.setup({
+  send: (message) => send(message),
+  online: () => ready,
+  changed: () => badge(),
+  initialized: () => initialized,
+});
 function browserName() {
   if (navigator.brave) return "Brave";
   const brands = (navigator.userAgentData?.brands ?? []).map((b) => b.brand).join(" ");
@@ -42,9 +49,7 @@ function badge() {
         ? "?"
         : busy
           ? "▶"
-          : tabs.size
-            ? "●"
-            : "ON";
+          : transfers.badge() || (tabs.size ? "●" : "ON");
   void chrome.action.setBadgeText({ text });
   void chrome.action.setBadgeBackgroundColor({ color: busy ? "#00684a" : "#5140b9" });
 }
@@ -87,6 +92,7 @@ async function free(g, close) {
 }
 function stop(t, close = false, notify = true) {
   if (!t || tasks.get(t.group) !== t) return;
+  delete t.stage;
   tasks.delete(t.group);
   clearTimeout(t.expiry);
   if (notify) void send({ type: "stop", group: t.group });
@@ -151,6 +157,11 @@ async function own(t, tab, url, starting = false) {
   const g = {
     t,
     allowed: permit,
+    downloading(url) {
+      record(t, "download", g.origin);
+      const known = (address) => verified.has(new URL(address).origin) || allowed(t, address);
+      void transfers.adopt(url, { group: t.group, keep: t.shared, allowed: known }).catch(quiet);
+    },
     verified,
     tab: tab.id,
     window: tab.windowId,
@@ -224,7 +235,8 @@ async function run(t, msg) {
   g.busy = true;
   badge();
   clearTimeout(g.idle);
-  const results = [];
+  const results = [],
+    started = Date.now();
   let image;
   try {
     for (const s of msg.steps) {
@@ -233,6 +245,10 @@ async function run(t, msg) {
       g.origin = new URL(tab.url).origin;
       record(t, s.action, g.origin);
       await marker(g, s.action);
+      if (s.action === "upload") {
+        if (t.stage?.id !== s.stage || !t.stage.done) throw new ActionError("File not received");
+        s.blob = new Blob(t.stage.parts);
+      }
       const result = await execute(g, s);
       live(t);
       await check(g, true);
@@ -244,7 +260,9 @@ async function run(t, msg) {
       if (JSON.stringify(results).length > 1500000)
         throw new ActionError("Result too large. Use fewer steps.");
     }
-    return { results, image };
+    await transfers.idle(t.group, Math.min(4000, started + 27000 - Date.now()));
+    const downloads = transfers.list((j) => j.group === t.group);
+    return { results, image, ...(downloads.length ? { downloads } : {}) };
   } finally {
     g.busy = false;
     if (!g.signal.aborted) g.idle = setTimeout(() => marker(g, "idle").catch(quiet), 1500);
@@ -254,17 +272,30 @@ async function run(t, msg) {
 async function dispatch(msg) {
   if (msg.type === "pong") return;
   if (msg.type === "resolved") return lookups.get(msg.id)?.(msg.allowed === true);
+  if (msg.type === "file") return transfers.receive(msg);
   const { group, id, type, task, url } = msg;
   let t = tasks.get(group);
   if (type === "stop") return stop(t, false, false);
   if (paused || !ready || !identity) return;
+  if (type === "stage") {
+    if (!t) return;
+    // Blobs live outside the worker's memory. Messages arrive in order.
+    if (msg.offset === 0) t.stage = { id, parts: [], size: 0 };
+    if (t.stage?.id !== id || t.stage.size !== msg.offset)
+      return send({ type: "staged", group, id, error: "Transfer interrupted" });
+    const bytes = transfers.fromBase64(msg.data);
+    t.stage.parts.push(new Blob([bytes]));
+    t.stage.size += bytes.length;
+    t.stage.done = msg.last;
+    return send({ type: "staged", group, id, offset: t.stage.size, done: msg.last });
+  }
   const reply = (payload) => send({ type: "result", group, id, ...payload });
   const timeout = setTimeout(() => {
     if (t) {
       void reply({ error: "30 s timeout. Verify state before retrying." });
       void stop(t);
     }
-  }, 30000);
+  }, 32000 + (Number(msg.extra) || 0));
   try {
     if (type === "open" || type === "request") {
       if (t || !webURL(url) || tasks.size >= 16) throw new ActionError("Invalid task or URL");
@@ -308,6 +339,7 @@ function disconnect() {
   const ws = socket;
   socket = link = undefined;
   ready = false;
+  transfers.interrupt();
   clearInterval(heartbeat);
   clearTimeout(deadline);
   clearTimeout(retry);
@@ -391,6 +423,7 @@ function connect() {
           void send({ type: "pause", paused });
           heartbeat = setInterval(() => send({ type: "ping" }), 20000);
           badge();
+          void transfers.pump();
         } else if (ready) void dispatch(msg);
       })
       .catch(() => {
@@ -411,13 +444,32 @@ async function init() {
     }
   }
   await remember();
+  await transfers.restore();
   await chrome.alarms.create("reconnect", { periodInMinutes: 0.5 });
   badge();
   connect();
 }
 const initialized = init();
 const wake = () => initialized.then(() => connect());
-chrome.runtime.onInstalled.addListener(wake);
+chrome.runtime.onInstalled.addListener(() => {
+  const french = chrome.i18n.getUILanguage().startsWith("fr");
+  const menu = (id, contexts, en, fr, rest = {}) =>
+    chrome.contextMenus.create({ id, contexts, title: french ? fr : en, ...rest });
+  chrome.contextMenus.removeAll(() => {
+    menu("link", ["link"], "Send link to server", "Envoyer le lien au serveur");
+    menu("media", ["image", "video", "audio"], "Send media to server", "Envoyer le média au serveur");
+    menu("page", ["page", "frame"], "Send file to server", "Envoyer le fichier au serveur", {
+      documentUrlPatterns: ["*://*/*.pdf", "*://*/*.pdf?*"],
+    });
+  });
+  void wake();
+});
+chrome.contextMenus.onClicked.addListener(async (info) => {
+  await initialized;
+  if (!identity) return chrome.action.openPopup?.().catch(quiet);
+  const url = { link: info.linkUrl, media: info.srcUrl, page: info.pageUrl }[info.menuItemId];
+  await transfers.sendLink(url).catch(quiet);
+});
 chrome.runtime.onStartup.addListener(wake);
 chrome.alarms.onAlarm.addListener(wake);
 chrome.debugger.onEvent.addListener((source, method, p) => {
@@ -510,10 +562,11 @@ async function popup(m) {
     const forgotten = await ack;
     revoked = undefined;
     disconnect();
-    if (!forgotten) return { authorized: false, connected: false, tasks: [], offlineRevoke: true };
+    if (!forgotten) return { authorized: false, connected: false, tasks: [], files: [], offlineRevoke: true };
   }
   const t = tasks.get(m.group);
   if (m.action === "stop") await stop(t);
+  if (m.action === "send" && identity) await transfers.sendDownload(m.download);
   if (m.action === "share") {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (
@@ -526,6 +579,7 @@ async function popup(m) {
       throw new ActionError("Select the exact ungrouped tab and reopen the extension.");
     const url = t.request;
     delete t.request;
+    t.shared = true;
     try {
       await own(t, tab, url);
       clearTimeout(t.expiry);
@@ -539,6 +593,7 @@ async function popup(m) {
     browserId: identity?.id,
     connected: ready,
     paused,
+    files: identity ? await transfers.recent() : [],
     tasks: [...tasks.values()].map((t) => ({
       group: t.group,
       task: t.task,

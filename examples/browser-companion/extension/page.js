@@ -1,3 +1,19 @@
+export function receivePart(origin, session, index, data) {
+  if (location.origin !== origin) return { error: "Page changed" };
+  if (index === 0) globalThis.companionParts = { session, list: [] };
+  const parts = globalThis.companionParts;
+  if (parts?.session !== session || parts.list.length !== index) return { error: "Page changed" };
+  const bytes =
+    Uint8Array.fromBase64?.(data) ?? Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+  parts.list.push(new Blob([bytes]));
+  return {};
+}
+// Called on the file field whose dialog the page just opened. It may not be in the document.
+export function registerPicker(session, ref) {
+  if (globalThis.companion?.session !== session)
+    globalThis.companion = { session, refs: new Map() };
+  globalThis.companion.refs.set(ref, { node: this, picker: true });
+}
 // Fixed functions run in an isolated CDP world. Arguments are always passed by value.
 export function stepInPage(step, origin, session) {
   if (location.origin !== origin) return { error: "Page changed" };
@@ -52,6 +68,7 @@ export function stepInPage(step, origin, session) {
   }
   const sensitive = (node) =>
     !!node &&
+    node.type !== "file" &&
     (node.type === "password" ||
       /password|passwd|one.time|cc-|webauthn|mot.de.passe|secret|token|otp|credit|carte|card|iban|pin.?code|\bpin\b|passcode|cvv|cvc|cryptogram|security.?code|verification.?code|code.de.v.rification|code.unique|2fa|mfa|num.ro.de.carte|date.d.expiration|ccnum|ccnumber|ccexp|ccmonth|ccyear|auth.?code|code.de.s.curit/i.test(
         [
@@ -172,7 +189,10 @@ export function stepInPage(step, origin, session) {
         !node.matches("button,a[href],input,textarea,select")
       )
         continue;
-      if (!visible(node) || disabled(node)) continue;
+      // Sites usually hide the real file field behind a button or a drop zone.
+      const picker = node.matches("input[type=file]");
+      const seen = visible(node);
+      if ((!seen && !picker) || disabled(node)) continue;
       if (
         node.matches(input) &&
         !editable(node) &&
@@ -206,7 +226,8 @@ export function stepInPage(step, origin, session) {
       } else {
         items.push({
           ref,
-          label: label(node),
+          label: label(node) || (picker ? node.accept || node.name : ""),
+          ...(picker && !seen ? { hidden: true } : {}),
           ...(node.hasAttribute("aria-expanded")
             ? { expanded: node.getAttribute("aria-expanded") === "true" }
             : {}),
@@ -296,7 +317,10 @@ export function stepInPage(step, origin, session) {
     if (control) node = control.control || control;
   } else {
     if (entry?.blocked || (node && redacted(node))) return blocked;
-    if (
+    if (step.action === "upload") {
+      if (!node || (!entry.picker && !node.isConnected) || disabled(node))
+        return { error: "Stale reference. Take another snapshot." };
+    } else if (
       !node?.isConnected ||
       !visible(node) ||
       label(node) !== entry.label ||
@@ -340,15 +364,17 @@ export function stepInPage(step, origin, session) {
     return { ok: true };
   }
   if (step.mode === "point" || step.mode === "target") {
-    if (node.type === "file") return { error: "Use upload with an explicit server file" };
+    if (node.type === "file") return { error: "Use upload with this ref and a server file" };
     const link = node.closest("a[href]");
-    if (link?.hasAttribute("download")) return { error: "Download links are not supported" };
     const rect = node.getBoundingClientRect();
     return {
       x: (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2,
       y: (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) / 2,
+      // A generated file has no network address. Its transfer checks the page it came from.
       href:
-        link?.href ||
+        (link && !(link.hasAttribute("download") && /^(blob|data):/.test(link.href))
+          ? link.href
+          : "") ||
         (node.form && node.type === "submit" ? node.formAction || node.form.action : undefined),
       menu: entry?.expanded != null,
       toggle: node.matches(toggle),
@@ -356,14 +382,35 @@ export function stepInPage(step, origin, session) {
   }
   if (step.action === "upload") {
     if (node.type !== "file" || node.webkitdirectory)
-      return { error: "Choose a visible file input" };
-    const bytes = Uint8Array.from(atob(step.data), (c) => c.charCodeAt(0));
+      return { error: "Choose a file field" };
+    const parts = globalThis.companionParts;
+    delete globalThis.companionParts;
+    if (parts?.session !== session) return { error: "File not received" };
+    const types = {
+      pdf: "application/pdf",
+      jpg: "image/jpeg",
+      jpeg: "image/jpeg",
+      png: "image/png",
+      webp: "image/webp",
+      gif: "image/gif",
+      svg: "image/svg+xml",
+      mp4: "video/mp4",
+      mp3: "audio/mpeg",
+      zip: "application/zip",
+      csv: "text/csv",
+      txt: "text/plain",
+      json: "application/json",
+      apk: "application/vnd.android.package-archive",
+      docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    };
     const store = new DataTransfer();
-    store.items.add(new File([bytes], step.file));
+    const type = types[step.file.split(".").at(-1).toLowerCase()] ?? "";
+    store.items.add(new File(parts.list, step.file, { type }));
     node.files = store.files;
     node.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     node.dispatchEvent(new Event("change", { bubbles: true }));
-    return { uploaded: true };
+    return { uploaded: true, size: store.files[0].size };
   }
   if (step.action === "inspect") {
     const { x, y, width, height } = node.getBoundingClientRect();

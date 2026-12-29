@@ -11,6 +11,36 @@ el("consent").textContent = tr(
   "This server can open tabs, read pages, take screenshots and act with your signed-in accounts in the background until you revoke access. Only authorize a trusted SSH tunnel.",
   "Ce serveur pourra ouvrir des onglets, lire les pages, les capturer et agir avec tes comptes connectés en arrière-plan jusqu’à révocation. Vérifie le tunnel SSH avant d’autoriser.",
 );
+const size = (bytes) =>
+  new Intl.NumberFormat(french ? "fr" : "en", {
+    style: "unit",
+    unit: bytes < 1e6 ? "kilobyte" : "megabyte",
+    maximumFractionDigits: bytes < 1e6 ? 0 : 1,
+  }).format(bytes < 1e6 ? Math.ceil(bytes / 1e3) : bytes / 1e6);
+const problem = (error) =>
+  (([
+    [
+      /UNAUTHORIZED|FORBIDDEN/,
+      "Refused by the site. Download it yourself, then send it from here.",
+      "Refusé par le site. Télécharge-le toi-même, puis envoie-le d’ici.",
+    ],
+    [/USER_CANCELED/, "Canceled", "Annulé"],
+    [/larger than/, "Over 500 MB", "Plus de 500 Mo"],
+    [/folder full/, "Received files folder full", "Dossier des fichiers reçus plein (10 Go)"],
+    [/disk/, "Server disk almost full", "Disque du serveur presque plein"],
+    [/Connection lost/, "Connection lost. Try again.", "Liaison coupée. Réessaie."],
+    [/unreadable/, "Allow access to file URLs in the extension details.", "Active « Autoriser l’accès aux URL de fichier » dans les détails de l’extension."],
+  ].find(([pattern]) => pattern.test(error)) ?? [, error, "Échec : " + error]).at(french ? 2 : 1));
+const describe = (f) =>
+  ({
+    download: f.warning
+      ? tr("Confirm it in your downloads", "À confirmer dans tes téléchargements")
+      : tr("Downloading…", "Téléchargement…"),
+    queued: tr("Waiting for the server", "En attente du serveur"),
+    sending: tr("Sending", "Envoi") + " · " + (f.percent ?? 0) + " %",
+    done: tr("On the server", "Sur le serveur"),
+    error: problem(f.error ?? ""),
+  })[f.state] ?? size(f.size);
 let previous = "",
   revision = 0,
   pending = false,
@@ -86,6 +116,30 @@ async function refresh(action = "state", args = {}) {
         list.append(share);
       }
     }
+    el("files").replaceChildren(
+      ...s.files.map((f) => {
+        const row = document.createElement("article"),
+          body = document.createElement("div"),
+          name = document.createElement("span"),
+          state = document.createElement("small");
+        name.textContent = name.title = f.name;
+        name.className = "name";
+        state.textContent = describe(f);
+        state.className = f.state ?? "";
+        body.append(name, state);
+        row.append(body);
+        if (f.download !== undefined && (!f.state || f.state === "error")) {
+          const send = document.createElement("button");
+          send.className = "send";
+          send.title = tr("Send to server", "Envoyer au serveur");
+          send.ariaLabel = send.title + " · " + f.name;
+          send.append(el("arrow").content.cloneNode(true));
+          send.onclick = () => refresh("send", { download: f.download });
+          row.append(send);
+        }
+        return row;
+      }),
+    );
   } catch (error) {
     if (current === revision) el("error").textContent = error.message;
   } finally {

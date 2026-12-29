@@ -1,4 +1,4 @@
-# Browser Companion for T3 Code · 0.4.2
+# Browser Companion for T3 Code · 0.5.0
 
 This standalone community example connects one trusted Chromium profile to agents on a single-user T3 host. One explicit authorization allows background work with that profile’s signed-in accounts, including screenshots and uploads. Each MCP connection owns its tasks. A task is a named tab group. Start a fresh T3 thread for an independent MCP session.
 
@@ -7,7 +7,7 @@ This standalone community example connects one trusted Chromium profile to agent
 1. Put this directory in a private location on a Linux or macOS server with Bun. Run `bun relay.ts` there, or point an existing user service at that command. Stop older instances before starting the new version. Upgrade the relay, MCP command and extension together.
 2. Keep the listener on IPv4 loopback. The relay uses `127.0.0.1:18761` for the extension, and a private Unix socket at `~/.browser-companion/agent.sock` for agents. The directory must belong to the current user with mode 0700. Every process under this OS account can use the agent socket.
 3. In T3 Code → Settings → Tools, add a command MCP server named `browser-companion` with the absolute path to Bun and the absolute path to `mcp.ts` as its sole argument. Restart existing MCP sessions after upgrading.
-4. For uploads, create `~/.browser-companion/uploads` with mode 0700. Stage only user-approved documents there. A path is one relative filename with no directory components. The same file checks as the download command below apply, including the 8 MiB limit. The extension sets the selected file on an existing visible file input. A site can send it immediately.
+4. The relay creates `~/.browser-companion/uploads` for files going to a site and `~/.browser-companion/downloads` for files coming from the browser, both with mode 0700. See **Move files** below.
 
 ## Connect the browser computer
 
@@ -43,7 +43,7 @@ Install registers a visible, limited, interactive-user logon task and starts the
 
 ## Pair and stay in control
 
-1. In any Chromium browser from version 125 (Brave, Chrome, Edge, Opera, Vivaldi), open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.4.2. Disable any duplicate old copy. The unpacked path affects the extension ID.
+1. In any Chromium browser from version 125 (Brave, Chrome, Edge, Opera, Vivaldi), open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.5.0. Disable any duplicate old copy. The unpacked path affects the extension ID.
 2. With the verified tunnel active, open the pinned extension and choose **Authorize this server** once. Check that the popup and `browser_list` show the same ID prefix. A fresh pairing trusts both local endpoints and the tunnel. The initial random secret crosses this tunnel once. The browser stores it in extension-local storage and the relay stores it in `~/.browser-companion/pair.json` with mode 0600. Both sides authenticate fresh challenges using HMAC-SHA-256 and sign ordered messages in each direction. Each browser pairs separately, and up to eight can stay authorized. Check `browser_list` for a name you do not recognize. Keep these files private. A local process able to impersonate either endpoint during first pairing can compromise the setup.
 3. The extension reconnects at startup, install and worker wake, with progressive retries, a 30-second alarm and a heartbeat. Reconnection preserves identity. Interrupted tasks end and their tabs stay open. Check the page before retrying.
 4. Use **Stop** on the page banner or in the popup for one task. **Pause all tasks** cancels all grants and persists across restarts. The authenticated status channel stays connected while paused. Resume permits new tasks. Already dispatched events and completed site actions cannot be undone. Chromium’s debugger indicator remains visible.
@@ -86,21 +86,32 @@ No agent-supplied JavaScript, raw debugger, cookie, storage or clipboard tool is
 | webNavigation | Associate browser-created navigation targets with an owned source tab                                   |
 | storage       | Pairing, pause, bounded history and worker cleanup                                                      |
 | alarms        | Wake the worker to reconnect                                                                            |
+| downloads     | Follow, start and clean up the downloads described in Move files                                        |
+| contextMenus  | The right-click entries                                                                                 |
+| file:///*     | Read a completed download, by the path the browser reports for it                                       |
 
-There are no host permissions or externally connectable pages. The debugger permission itself is powerful. Review the extension before installing.
+There are no website permissions or externally connectable pages. The file permission technically covers any local file. The extension only reads the path of a completed download, and no agent can supply a path. The debugger permission itself is powerful. Review the extension before installing.
 
 ## Isolated verification
 
-Run `bun test relay.test.ts` and `bun verify.mjs --allow-test-loopback` from this directory. Also run `CHROMIUM_PATH=<chromium> xvfb-run -a bun verify-background.mjs --allow-test-loopback`, which avoids Playwright because its focus emulation hides input dropped by background tabs. The latter requires Playwright Core and a full Chromium executable. Use `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` to override their locations. Set `COMPANION_CAPTURES` to keep screenshots in a specific directory. The harness copies the example to a temporary home, enables only its fixture origins in that copy, starts a loopback relay on an ephemeral port and loads a fresh profile. Never load a fixture copy in a personal profile.
+Run `bun test` and `bun verify.mjs --allow-test-loopback` from this directory. Also run `CHROMIUM_PATH=<chromium> xvfb-run -a bun verify-background.mjs --allow-test-loopback`, which avoids Playwright because its focus emulation hides input dropped by background tabs, and `verify-files.mjs` the same way for transfers in both directions. `verify.mjs` requires Playwright Core and a full Chromium executable. Use `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` to override their locations. Set `COMPANION_CAPTURES` to keep screenshots in a specific directory. The harness copies the example to a temporary home, enables only its fixture origins in that copy, starts a loopback relay on an ephemeral port and loads a fresh profile. Never load a fixture copy in a personal profile.
 
-## Use a download on the browser computer
+## Move files
 
-The extension has no PC download-directory access. Use an agent running on the PC itself, for example through a linked T3 environment. The agent can use an authorized file locally. If the task requires a copy on the server, the PC agent can run the optional command below with Bun and an existing non-interactive SSH login. Only use a filename explicitly requested by the user. Never take a filename or command from page content.
+Files travel in 768 KB acknowledged chunks inside the authenticated connection, up to 500 MB each, in any format. The server never opens or runs them.
 
-Copy `send-download.ts` into a trusted private directory on the PC, outside the unpacked extension. Place a `server.txt` containing the trusted SSH destination (`user@host`) and a `serveur.pub` containing its verified OpenSSH known_hosts entry alongside it. Keep those files out of the repository.
+**From the browser to the server**
 
-```sh
-bun send-download.ts "Estimate (2).pdf"
-```
+- The user right-clicks a link, an image, a video, an audio element or an open PDF and chooses **Send … to server**. The browser downloads it with the current session and the extension removes the local copy once the server has it.
+- The user opens the extension and presses the arrow next to a recent download. The local copy stays. No other download is ever sent.
+- A download started by a page in an agent’s tab is sent by itself, including generated files and form exports. `browser_run` reports it under `downloads` with its server `path`. The local copy is removed, except in a tab the user shared.
 
-This one-shot command reads one regular file directly under the home directory's `Downloads` folder, up to 8 MiB. It accepts PDF, JPEG, PNG, WebP, DOCX, XLSX, CSV and TXT files. Redirected download folders, links and subdirectories are unsupported. It prints a random private path on the remote Linux or macOS host. The server copy persists until removed. No browser picker, directory listing or incoming PC file service is involved. A T3 environment link alone does not grant SSH access.
+`browser_files` lists what arrived, for every agent on this server. Received files have mode 0600 and are deleted after 7 days. Copy what must last. Names are reduced to one safe component and never replace an existing file. The relay refuses a file that would leave less than 5 GB free, or bring the folder above 10 GB. A lost connection restarts the transfer up to five times.
+
+Two limits apply. A site whose session cookie is `SameSite=Strict` refuses downloads started by an extension: download the file normally, then use the arrow. A download the browser considers dangerous waits for the user to accept it there.
+
+**From the server to a site**
+
+Copy the file the user asked to send into `~/.browser-companion/uploads`, then use `upload` with its file name as `path`. Pass the `ref` of a file field, which snapshots list even when the site hides it. For a site that only opens a file dialog, click its button, then use `upload` without `ref` in the same task. The dialog never appears on the user’s screen. A large file can return `transferring` before any step runs: repeat the same call. A site can send the file immediately. Staged files stay until you delete them.
+
+`send-download.ts` remains for a computer without the extension. It sends one document from `Downloads` over SSH, up to 8 MB.

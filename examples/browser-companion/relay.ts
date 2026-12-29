@@ -1,12 +1,21 @@
 import { lookup } from "node:dns/promises";
 import { createServer, type Socket } from "node:net";
-import { mkdirSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  mkdirSync,
+  lstatSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { ServerWebSocket } from "bun";
 import { socketPath, directory } from "./paths";
 import { validate, tools } from "./protocol";
-import { readDownload } from "./send-download";
+import { append, begin, interrupt, list, prepare, staged } from "./files";
 import {
   channel,
   keyFor,
@@ -32,6 +41,7 @@ function privatePath(path: string, dir = false) {
   return true;
 }
 privatePath(directory, true);
+prepare();
 const path = join(directory, "pair.json");
 type Pair = {
   id: string;
@@ -64,7 +74,23 @@ type Browser = {
   link?: ReturnType<typeof channel>;
 };
 type Peer = ServerWebSocket<Browser>;
-type Task = { browser: string; owner: Socket; task: string; tabs: number[]; expires?: Timer };
+type Stage = {
+  id: string;
+  key: string;
+  size: number;
+  acked: number;
+  done: boolean;
+  error?: string;
+  wake?: () => void;
+};
+type Task = {
+  browser: string;
+  owner: Socket;
+  task: string;
+  tabs: number[];
+  expires?: Timer;
+  stage?: Stage;
+};
 const tasks = new Map<string, Task>();
 const pending = new Map<
   string,
@@ -85,6 +111,7 @@ function release(group: string, error: string, notify = true) {
   if (!task) return;
   clearTimeout(task.expires);
   tasks.delete(group);
+  task.stage?.wake?.();
   for (const [id, p] of pending) if (p.group === group) finish(id, { error });
   if (notify) void active.get(task.browser)?.data.link?.send({ type: "stop", group });
 }
@@ -95,16 +122,65 @@ function detach(peer: Peer) {
   const id = peer.data.id;
   if (!id || active.get(id) !== peer) return;
   active.delete(id);
+  interrupt(id);
   clearTasks(id, absent);
   const pair = pairs.get(id);
   if (pair) save({ ...pair, lastSeen: Date.now() });
 }
-function rpc(browser: string, group: string, payload: object) {
+const chunkSize = 768 * 1024;
+const signal = (s: Stage, ms: number) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    s.wake = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+  });
+// Copy a staged file to the extension in acknowledged chunks. It reaches a site only in the later upload step.
+async function push(group: string, t: Task, s: Stage, fd: number) {
+  try {
+    for (let offset = 0, last = false; !last; ) {
+      const bytes = Buffer.alloc(Math.min(chunkSize, s.size - offset));
+      if (readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) throw Error("File changed");
+      last = offset + bytes.length === s.size;
+      const message = { type: "stage", group, id: s.id, offset, data: bytes.toString("base64"), last };
+      void active.get(t.browser)?.data.link?.send(message);
+      offset += bytes.length;
+      while (last ? !s.done : offset - s.acked > 3 * chunkSize) {
+        const before = s.acked;
+        await signal(s, 30000);
+        if (tasks.get(group) !== t || t.stage !== s) return;
+        if (s.error) throw Error(s.error);
+        if (!s.done && s.acked === before)
+          throw Error("The browser did not accept the file. Reload the extension (0.5 or later).");
+      }
+    }
+  } catch (error) {
+    s.error = error instanceof Error ? error.message : "Transfer failed";
+  } finally {
+    closeSync(fd);
+  }
+}
+async function stage(group: string, t: Task, name: string) {
+  const file = staged(name);
+  let s = t.stage;
+  if (s?.key === file.key && !s.error) closeSync(file.fd);
+  else {
+    s = { id: crypto.randomUUID(), key: file.key, size: file.size, acked: 0, done: false };
+    t.stage?.wake?.();
+    t.stage = s;
+    void push(group, t, s, file.fd);
+  }
+  for (const end = Date.now() + 25000; !s.done && !s.error && Date.now() < end; ) await Bun.sleep(40);
+  if (s.error) throw Error(s.error);
+  return s;
+}
+function rpc(browser: string, group: string, payload: object, ms = 32000) {
   const id = crypto.randomUUID();
   return new Promise((resolve) => {
     const timer = setTimeout(
       () => release(group, "Timeout. Check the page and start a new task."),
-      32000,
+      ms,
     );
     pending.set(id, { group, timer, resolve });
     void active.get(browser)?.data.link?.send({ ...payload, group, id });
@@ -136,6 +212,7 @@ async function route(owner: Socket, name: string, args: Record<string, unknown>)
         ...(!active.has(pair.id) ? { hint: absent } : {}),
       }))
       .sort((a, b) => Number(b.connected && !b.paused) - Number(a.connected && !a.paused));
+  if (name === "browser_files") return list();
   const browser = String(args.browser);
   const pair = pairs.get(browser),
     peer = active.get(browser);
@@ -172,18 +249,23 @@ async function route(owner: Socket, name: string, args: Record<string, unknown>)
   if (pending.size >= 32) throw Error("Too many pending calls");
   validate(steps);
   const batch = [];
+  let extra = 0;
   for (const s of steps as Record<string, unknown>[]) {
     if (s.action !== "upload") batch.push(s);
     else {
-      const file = s.path as string;
-      const bytes = await readDownload(file, join(directory, "uploads")).catch(() => {
-        throw Error("Stage a regular document up to 8 MiB under ~/.browser-companion/uploads");
-      });
-      batch.push({ action: "upload", ref: s.ref, file, data: bytes.toString("base64") });
+      const file = await stage(group, t, s.path as string);
+      if (!file.done)
+        return {
+          transferring: { file: s.path, percent: Math.floor((100 * file.acked) / file.size) },
+          next: "No step ran yet. Make the same browser_run call again to continue.",
+        };
+      // Leave time to hand a large file over to the page.
+      extra = Math.ceil(file.size / 5_000_000) * 1000;
+      batch.push({ action: "upload", ref: s.ref, file: s.path, stage: file.id });
     }
   }
   if (tasks.get(group) !== t || !t.tabs.includes(tab)) throw Error("Task stopped");
-  return rpc(browser, group, { type: "run", tab, steps: batch });
+  return rpc(browser, group, { type: "run", tab, steps: batch, extra }, 34000 + extra);
 }
 
 async function receive(peer: Peer, raw: string) {
@@ -261,7 +343,29 @@ async function receive(peer: Peer, raw: string) {
     return;
   }
   const t = tasks.get(msg.group);
+  // Files belong to the browser, not to a task: one the user sends has none, and a transfer outlives its tab.
+  if (msg.type === "file") {
+    const task = t?.browser === id ? t.task : undefined;
+    let reply;
+    try {
+      reply = begin(id, msg.id, msg, task);
+    } catch {
+      reply = { error: "Server cannot store the file" };
+    }
+    return b.link!.send({ type: "file", id: msg.id, ...reply });
+  }
+  if (msg.type === "chunk")
+    return b.link!.send({ type: "file", id: msg.id, ...append(id, msg.id, msg) });
   if (t?.browser !== id) return;
+  if (msg.type === "staged") {
+    const s = t.stage;
+    if (s?.id !== msg.id) return;
+    if (msg.error) s!.error = String(msg.error);
+    else if (Number.isSafeInteger(msg.offset)) s!.acked = msg.offset;
+    s!.done = !msg.error && msg.done === true;
+    s!.wake?.();
+    return;
+  }
   if (msg.type === "resolve") {
     const host = msg.host;
     if (

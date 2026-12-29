@@ -242,10 +242,10 @@ try {
   assert.deepEqual(await step("click", { ...point, confirm: true }), { clicked: true });
   assert.equal(await tab.locator("#pay").textContent(), "Done");
   const upload = join(home, ".browser-companion", "uploads");
-  fs.mkdirSync(upload);
   fs.writeFileSync(join(upload, "demo.txt"), "Test");
   assert.deepEqual(await step("upload", { ...ref("Document"), path: "demo.txt" }), {
     uploaded: true,
+    size: 4,
   });
   assert.equal(await tab.locator("[type=file]").evaluate((el) => el.files[0].size), 4);
   assert.deepEqual(await step("click", ref("Ville")), { clicked: true });

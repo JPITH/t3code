@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Browser Companion for T3 Code (community)",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "minimum_chrome_version": "125",
-  "permissions": ["debugger", "tabs", "tabGroups", "webNavigation", "storage", "alarms"],
+  "permissions": ["debugger", "tabs", "tabGroups", "webNavigation", "storage", "alarms", "downloads", "contextMenus"],
+  "host_permissions": ["file:///*"],
   "background": { "service_worker": "worker.js", "type": "module" },
   "icons": { "64": "icon.png" },
   "action": {
@@ -13,6 +14,6 @@
   },
   "commands": { "_execute_action": { "suggested_key": { "default": "Alt+Shift+Y" } } },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:18761"
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src ws://127.0.0.1:18761 file:"
   }
 }
