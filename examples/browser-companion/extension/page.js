@@ -482,6 +482,10 @@ export function stepInPage(step, origin, session) {
     node.dispatchEvent(new Event("change", { bubbles: true }));
     return { filled: true };
   }
+  if (node.matches("[role=slider],[role=spinbutton],input[type=range]"))
+    return {
+      error: `Not a text field. Range ${node.ariaValueMin ?? node.min ?? "?"} to ${node.ariaValueMax ?? node.max ?? "?"}. Click it by ref, press ArrowLeft or ArrowRight, then read its value in a snapshot.`,
+    };
   return { error: "Unsupported control" };
 }
 
