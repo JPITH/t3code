@@ -43,6 +43,9 @@ const server = Bun.serve({
       return Response.redirect("http://127.0.0.1:" + blocked.port + "/private");
     if (path === "/outside")
       return html('<iframe src="http://localhost:' + server.port + '/frame" height=150></iframe>');
+    if (path === "/blank") return html('<iframe></iframe><iframe srcdoc="<p>Local frame</p>"></iframe>');
+    if (path === "/blank-secret")
+      return html('<iframe srcdoc="<input type=password value=fixture-value>"></iframe>');
     if (path === "/child") return html("<button>Child tab</button>");
     if (path === "/frame")
       return html(
@@ -201,6 +204,17 @@ try {
   assert.match(snap.text, /Useful frame text/);
   assert.equal((await step("click", ref("Retrait sur place"))).checked, "true");
   assert.match(await step("click", ref("Retrait sur place")), /Stale/);
+  for (const [path, safe] of [
+    ["/blank", true],
+    ["/blank-secret", false],
+  ]) {
+    const t = { browser, task: "Cadres " + path };
+    t.tab = (await open(al, t, path)).tab;
+    const shot = await step("screenshot", {}, t);
+    if (safe) assert.equal(shot.mimeType, "image/jpeg");
+    else assert.match(shot, /Sensitive/);
+    await al("browser_close", { browser, task: t.task });
+  }
   for (const [name, text] of [
     ["Ville", "Douala"],
     ["Site", "https://example.com"],

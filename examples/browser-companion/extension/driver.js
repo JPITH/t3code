@@ -112,13 +112,16 @@ export async function event(g, source, method, p, stop) {
 }
 async function frames(g, all = true) {
   const out = [];
+  // Frames without a web origin never receive actions. Screenshots still inspect them.
+  out.local = [];
   for (const sid of [undefined, ...(all ? g.sessions : [])]) {
     const { frameTree } = await cdp(g, "Page.getFrameTree", {}, sid);
     function visit({ frame, childFrames }) {
-      if (out.length >= 32) fail("Too many frames");
+      if (out.length + out.local.length >= 64) fail("Too many frames");
       if (!webURL(frame.url)) {
         if (!frame.parentId && !sid) fail("Blocked page");
-        out.skipped = true;
+        out.local.push({ id: frame.id, sid, origin: "null" });
+        if (all) childFrames?.forEach(visit);
         return;
       }
       if (!out.some((f) => f.id === frame.id))
@@ -389,9 +392,8 @@ export async function execute(g, s) {
     return { origin: main.origin, title, items, text: lines.join("\n").slice(0, 16000) };
   }
   if (s.action === "screenshot") {
-    if (list.skipped) fail("Cannot safely capture every frame");
     const guard = async () => {
-      for (const frame of list) await page(g, frame, { mode: "capture" });
+      for (const frame of [...list, ...list.local]) await page(g, frame, { mode: "capture" });
     };
     await guard();
     const { data } = await cdp(g, "Page.captureScreenshot", {

@@ -24,6 +24,10 @@ function Get-CompanionConfig {
     if (-not [IO.Path]::IsPathRooted($settings.key) -or -not (Test-Path -LiteralPath $settings.key -PathType Leaf)) {
         throw 'Set key to an existing absolute private key path.'
     }
+    if ($settings.knownHosts -and (-not [IO.Path]::IsPathRooted($settings.knownHosts) -or
+        $settings.knownHosts -match '[\s"]' -or -not (Test-Path -LiteralPath $settings.knownHosts -PathType Leaf))) {
+        throw 'Set knownHosts to an existing absolute path without spaces, or remove it.'
+    }
     if ($WithBrave -or $Action -eq 'StartBrave') {
         if (-not [IO.Path]::IsPathRooted($settings.brave) -or
             [IO.Path]::GetFileName($settings.brave) -ne 'brave.exe' -or
@@ -41,7 +45,7 @@ function Remove-CompanionTask([string] $Name) {
     }
 }
 function Set-CompanionTask([string] $Name, [string] $Mode) {
-    $params = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" {1}' -f $PSCommandPath, $Mode
+    $params = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "{0}" {1}' -f $PSCommandPath, $Mode
     $command = New-ScheduledTaskAction -Execute $shell -Argument $params
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
@@ -83,8 +87,9 @@ switch ($Action) {
         while ($true) {
             $settings = Get-CompanionConfig
             $started = [DateTime]::UtcNow
+            $hosts = if ($settings.knownHosts) { @('-o', "UserKnownHostsFile=$($settings.knownHosts)") } else { @() }
             & $ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes `
-                -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 `
+                -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 @hosts `
                 -i $settings.key -L '127.0.0.1:18761:127.0.0.1:18761' $settings.destination
             if (([DateTime]::UtcNow - $started).TotalSeconds -gt 60) { $delay = 2 }
             Start-Sleep -Seconds $delay

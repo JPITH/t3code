@@ -24,6 +24,7 @@ On Windows, use either the foreground tunnel or the optional scheduled task. Sto
 | `destination` | SSH destination in user@host form                                                                     |
 | `key`         | Absolute private key path. Use forward slashes in JSON. The key must work with OpenSSH in batch mode. |
 | `brave`       | Absolute path to brave.exe, only for the optional Brave task                                          |
+| `knownHosts`  | Optional absolute path, without spaces, to a known_hosts file holding the verified server key          |
 
 Run one of the following in Windows PowerShell under your own account, from the script directory.
 
