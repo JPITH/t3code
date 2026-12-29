@@ -14,6 +14,7 @@ $braveTask = "$base - Brave"
 $config = Join-Path $env:LOCALAPPDATA 'BrowserCompanion\config.json'
 $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
 $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$console = Join-Path $env:SystemRoot 'System32\conhost.exe'
 
 function Get-CompanionConfig {
     $settings = Get-Content -Raw -LiteralPath $config -Encoding UTF8 | ConvertFrom-Json
@@ -53,9 +54,14 @@ function Remove-CompanionTask([string] $Name) {
     }
 }
 function Set-CompanionTask([string] $Name, [string] $Mode) {
-    $params = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "{0}" {1}' -f $PSCommandPath, $Mode
-    $command = New-ScheduledTaskAction -Execute $shell -Argument $params
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    # A headless console has no window or taskbar entry that could be closed by mistake.
+    $params = '--headless "{0}" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File "{1}" {2}' -f $shell, $PSCommandPath, $Mode
+    $command = New-ScheduledTaskAction -Execute $console -Argument $params
+    $trigger = @(New-ScheduledTaskTrigger -AtLogOn -User $identity.Name)
+    # Task Scheduler does not restart an interrupted process. IgnoreNew makes this a no-op while it runs.
+    if ($Mode -eq 'Tunnel') {
+        $trigger += New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 1)
+    }
     $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
     $options = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
