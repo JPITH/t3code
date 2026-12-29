@@ -1,4 +1,4 @@
-# Browser Companion for T3 Code · 0.5.2
+# Browser Companion for T3 Code · 0.5.3
 
 This standalone community example connects one trusted Chromium profile to agents on a single-user T3 host. One explicit authorization allows background work with that profile’s signed-in accounts, including screenshots and uploads. Each MCP connection owns its tasks. A task is a named tab group. Start a fresh T3 thread for an independent MCP session.
 
@@ -8,6 +8,8 @@ This standalone community example connects one trusted Chromium profile to agent
 2. Keep the listener on IPv4 loopback. The relay uses `127.0.0.1:18761` for the extension, and a private Unix socket at `~/.browser-companion/agent.sock` for agents. The directory must belong to the current user with mode 0700. Every process under this OS account can use the agent socket.
 3. In T3 Code → Settings → Tools, add a command MCP server named `browser-companion` with the absolute path to Bun and the absolute path to `mcp.ts` as its sole argument. Restart existing MCP sessions after upgrading.
 4. The relay creates `~/.browser-companion/uploads` for files going to a site and `~/.browser-companion/downloads` for files coming from the browser, both with mode 0700. See **Move files** below.
+
+Turn off "Ask where to save each file before downloading" in the browser's download settings. An extension cannot answer that dialog, so files an agent downloads would wait for the user.
 
 ## Connect the browser computer
 
@@ -43,7 +45,7 @@ Install registers a visible, limited, interactive-user logon task and starts the
 
 ## Pair and stay in control
 
-1. In any Chromium browser from version 125 (Brave, Chrome, Edge, Opera, Vivaldi), open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.5.2. Disable any duplicate old copy. The unpacked path affects the extension ID.
+1. In any Chromium browser from version 125 (Brave, Chrome, Edge, Opera, Vivaldi), open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.5.3. Disable any duplicate old copy. The unpacked path affects the extension ID.
 2. With the verified tunnel active, open the pinned extension and choose **Authorize this server** once. Check that the popup and `browser_list` show the same ID prefix. A fresh pairing trusts both local endpoints and the tunnel. The initial random secret crosses this tunnel once. The browser stores it in extension-local storage and the relay stores it in `~/.browser-companion/pair.json` with mode 0600. Both sides authenticate fresh challenges using HMAC-SHA-256 and sign ordered messages in each direction. Each browser pairs separately, and up to eight can stay authorized. Check `browser_list` for a name you do not recognize. Keep these files private. A local process able to impersonate either endpoint during first pairing can compromise the setup.
 3. The extension reconnects at startup, install and worker wake, with progressive retries, a 30-second alarm and a heartbeat. Reconnection preserves identity. Interrupted tasks end and their tabs stay open. Check the page before retrying.
 4. Use **Stop** on the page banner or in the popup for one task. **Pause all tasks** cancels all grants and persists across restarts. The authenticated status channel stays connected while paused. Resume permits new tasks. Already dispatched events and completed site actions cannot be undone. Chromium’s debugger indicator remains visible.

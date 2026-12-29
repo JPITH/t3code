@@ -111,6 +111,14 @@ async function settle(job) {
     delete job.warning;
   } else if (!["safe", "accepted"].includes(item.danger))
     job.warning = "The browser is asking the user to confirm this download";
+  else if (item.filename) delete job.warning;
+  else
+    setTimeout(async () => {
+      const [late] = await chrome.downloads.search({ id: job.download });
+      if (!ready() || late?.state !== "in_progress" || late.filename) return;
+      job.warning = "The browser is asking the user where to save this file. Ask them to turn that setting off";
+      changed(job);
+    }, 1500);
   changed(job);
   void pump();
 }
