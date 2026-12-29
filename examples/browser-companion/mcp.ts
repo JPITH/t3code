@@ -42,6 +42,13 @@ function channel() {
       const content: object[] = [{ type: "text", text: JSON.stringify(image ? rest : result) }];
       if (typeof image === "string" && image.startsWith("data:image/jpeg;base64,")) {
         content.push({ type: "image", mimeType: "image/jpeg", data: image.slice(23) });
+        // Some models answer on a 0–1000 scale unless each image says otherwise.
+        const { width, height } = rest.results?.at(-1) ?? {};
+        if (width && height)
+          content.push({
+            type: "text",
+            text: `Coordinates on this image are pixels, not a 0–1000 scale: x from 0 to ${width - 1}, y from 0 to ${height - 1}, center ${width >> 1},${height >> 1}.`,
+          });
       }
       send({ id, result: { content, isError: !!result.error } });
     } catch {
