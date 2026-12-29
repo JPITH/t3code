@@ -102,7 +102,11 @@ switch ($Action) {
             $settings = Get-CompanionConfig
             $started = [DateTime]::UtcNow
             $hosts = if ($settings.knownHosts) { @('-o', "UserKnownHostsFile=$($settings.knownHosts)") } else { @() }
-            if ($settings.bridge) { & $settings.runtime $settings.bridge }
+            if ($settings.bridge) {
+                # An orphaned bridge keeps headless conhost alive and blocks the next scheduled start.
+                $guard = 'data:text/javascript,const parent=process.ppid;setInterval(()=>{try{process.kill(parent,0)}catch{process.exit(1)}},500).unref()'
+                & $settings.runtime --import $guard $settings.bridge
+            }
             else {
                 & $ssh -N -T -o BatchMode=yes -o IdentitiesOnly=yes -o ForwardAgent=no -o StrictHostKeyChecking=yes `
                     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ExitOnForwardFailure=yes -o ConnectTimeout=10 @hosts `

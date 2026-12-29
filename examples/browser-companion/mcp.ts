@@ -73,7 +73,7 @@ createInterface({ input: process.stdin })
               ? params.protocolVersion
               : "2025-11-25",
             capabilities: { tools: {} },
-            serverInfo: { name: "browser-companion", version: "0.4.0" },
+            serverInfo: { name: "browser-companion", version: "0.4.1" },
           },
         });
       case "ping":

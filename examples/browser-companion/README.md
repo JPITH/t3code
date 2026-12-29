@@ -1,4 +1,4 @@
-# Browser Companion for T3 Code · 0.4.0
+# Browser Companion for T3 Code · 0.4.1
 
 This standalone community example connects one trusted Chromium profile to agents on a single-user T3 host. One explicit authorization allows background work with that profile’s signed-in accounts, including screenshots and uploads. Each MCP connection owns its tasks. A task is a named tab group. Start a fresh T3 thread for an independent MCP session.
 
@@ -43,7 +43,7 @@ Install registers a visible, limited, interactive-user logon task and starts the
 
 ## Pair and stay in control
 
-1. In Brave or Chrome based on Chromium 125 or later, open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.4.0. Disable any duplicate old copy. The unpacked path affects the extension ID.
+1. In Brave or Chrome based on Chromium 125 or later, open the extensions manager, enable developer mode and load the unpacked `extension` directory. When upgrading, reload it and verify version 0.4.1. Disable any duplicate old copy. The unpacked path affects the extension ID.
 2. With the verified tunnel active, open the pinned extension and choose **Authorize this server** once. Check that the popup and `browser_list` show the same ID prefix. A fresh pairing trusts both local endpoints and the tunnel. The initial random secret crosses this tunnel once. The browser stores it in extension-local storage and the relay stores it in `~/.browser-companion/pair.json` with mode 0600. Both sides authenticate fresh challenges using HMAC-SHA-256 and sign ordered messages in each direction. Keep these files private. A local process able to impersonate either endpoint during first pairing can compromise the setup.
 3. The extension reconnects at startup, install and worker wake, with progressive retries, a 30-second alarm and a heartbeat. Reconnection preserves identity. Interrupted tasks end and their tabs stay open. Check the page before retrying.
 4. Use **Stop** on the page banner or in the popup for one task. **Pause all tasks** cancels all grants and persists across restarts. The authenticated status channel stays connected while paused. Resume permits new tasks. Already dispatched events and completed site actions cannot be undone. Chromium’s debugger indicator remains visible.
@@ -91,7 +91,7 @@ There are no host permissions or externally connectable pages. The debugger perm
 
 ## Isolated verification
 
-Run `bun test relay.test.ts` and `bun verify.mjs --allow-test-loopback` from this directory. The latter requires Playwright Core and a full Chromium executable. Use `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` to override their locations. Set `COMPANION_CAPTURES` to keep screenshots in a specific directory. The harness copies the example to a temporary home, enables only its fixture origins in that copy, starts a loopback relay on an ephemeral port and loads a fresh profile. Never load a fixture copy in a personal profile.
+Run `bun test relay.test.ts` and `bun verify.mjs --allow-test-loopback` from this directory. Also run `CHROMIUM_PATH=<chromium> xvfb-run -a bun verify-background.mjs --allow-test-loopback`, which avoids Playwright because its focus emulation hides input dropped by background tabs. The latter requires Playwright Core and a full Chromium executable. Use `PLAYWRIGHT_CORE` and `CHROMIUM_PATH` to override their locations. Set `COMPANION_CAPTURES` to keep screenshots in a specific directory. The harness copies the example to a temporary home, enables only its fixture origins in that copy, starts a loopback relay on an ephemeral port and loads a fresh profile. Never load a fixture copy in a personal profile.
 
 ## Use a download on the browser computer
 

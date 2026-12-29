@@ -58,6 +58,8 @@ export async function enable(g, sessionId) {
     sessionId,
   );
   if (!sessionId) {
+    // Chromium drops mouse and key events sent to a hidden tab unless it emulates focus.
+    await cdp(g, "Emulation.setFocusEmulationEnabled", { enabled: true });
     await cdp(g, "Runtime.enable");
     await cdp(g, "Runtime.addBinding", { name: "stopCompanion", executionContextName: worldName });
   } else g.sessions.add(sessionId);
