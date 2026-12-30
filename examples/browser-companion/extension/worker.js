@@ -207,7 +207,7 @@ async function own(t, tab, url, starting = false) {
     g.busy = false;
     report(t);
     void chrome.storage.session.get("recentTabs").then(({recentTabs = []}) =>
-      chrome.storage.session.set({recentTabs: [g.tab, ...recentTabs.filter(id => id !== g.tab)].slice(0,64)})
+      chrome.storage.session.set({recentTabs: [{ id: g.tab, origin: g.origin }, ...recentTabs.filter(item => item.id !== g.tab)].slice(0, 64)})
     ).catch(quiet);
     record(t, starting ? "open" : "share", g.origin);
     return { task: t.task, tab: g.tab };
@@ -285,21 +285,22 @@ async function openOrResume(t, raw) {
     ]);
     live(t);
     const focus = current[0];
-    const recent = stored.recentTabs ?? [];
+    const recent = (stored.recentTabs ?? []).filter(item => item.origin === target.origin).map(item => item.id);
     const home = target.href === target.origin + "/";
-    const matches = all.filter(tab => !tab.incognito && !tab.discarded &&
+    const pending = all.some(tab => !tab.incognito && tab.pendingUrl === target.href);
+    const matches = all.filter(tab => !tab.incognito &&
       webURL(tab.url) && new URL(tab.url).origin === target.origin);
     const exact = matches.filter(tab => tab.url === target.href);
     // Never substitute another resource for a deep link. A site's home URL
     // can resume the active or previously used page without navigating it.
-    const pool = exact.length ? exact : home ? matches.filter(tab =>
+    const pool = exact.length ? exact : home && !pending ? matches.filter(tab =>
       tab.id === focus?.id || recent.includes(tab.id)) : [];
     const score = tab => tab.id === focus?.id ? 1000 :
       recent.includes(tab.id) ? 500 - recent.indexOf(tab.id) :
       (tab.windowId === focus?.windowId ? 2 : 0) + Number(tab.active);
     pool.sort((a,b) => score(b) - score(a) || b.lastAccessed - a.lastAccessed);
-    const candidate = pool.find(tab => !tab.pendingUrl && !tabs.has(tab.id) && !cleaning.has(tab.id));
-    if (!candidate && pool.length)
+    const candidate = pool.find(tab => !tab.discarded && !tab.pendingUrl && !tabs.has(tab.id) && !cleaning.has(tab.id));
+    if (!candidate && (pool.length || pending))
       throw new ActionError("Matching tab busy or loading. Use browser_list or retry.");
     let result;
     if (candidate) {
