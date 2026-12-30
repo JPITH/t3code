@@ -98,7 +98,7 @@ const pending = new Map<
   { group: string; resolve: (result: unknown) => void; timer: Timer }
 >();
 const active = new Map<string, Peer>();
-const absent = 
+const absent =
   "Navigateur absent. Vérifiez le tunnel SSH, le navigateur et l’autorisation de l’extension.";
 function finish(id: string, result: unknown) {
   const call = pending.get(id);
