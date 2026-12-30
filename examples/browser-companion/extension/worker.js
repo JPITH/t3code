@@ -80,10 +80,9 @@ async function free(g, close) {
   try {
     await detach(g);
     const tab = await chrome.tabs.get(g.tab);
-    if (g.group !== undefined && tab.groupId === g.group) {
-      if (close) await chrome.tabs.remove(g.tab);
-      else await chrome.tabs.ungroup(g.tab);
-    }
+    // Closing a task must never close a tab borrowed from the user.
+    if (close && g.created && tab.groupId === -1 && tab.windowId === g.window)
+      await chrome.tabs.remove(g.tab);
   } catch {
   } finally {
     cleaning.delete(g.tab);
@@ -140,7 +139,7 @@ async function own(t, tab, url, starting = false) {
     tab.incognito ||
     tabs.has(tab.id) ||
     cleaning.has(tab.id) ||
-    (tab.groupId !== -1 && tab.groupId !== t.id) ||
+    tab.groupId !== -1 ||
     (t.window && tab.windowId !== t.window)
   )
     throw new ActionError("Choose an ungrouped public web tab");
@@ -165,6 +164,8 @@ async function own(t, tab, url, starting = false) {
     },
     verified,
     tab: tab.id,
+    created: starting,
+    group: -1,
     window: tab.windowId,
     controller,
     signal: controller.signal,
@@ -179,19 +180,7 @@ async function own(t, tab, url, starting = false) {
   };
   tabs.set(g.tab, g);
   try {
-    g.group =
-      tab.groupId === t.id
-        ? t.id
-        : await chrome.tabs.group({
-            tabIds: [g.tab],
-            ...(t.id !== undefined ? { groupId: t.id } : {}),
-          });
-    live(t);
-    if (t.id === undefined) {
-      t.id = g.group;
-      t.window = g.window;
-      await chrome.tabGroups.update(t.id, { title: t.task, color: "purple" });
-    }
+    t.window ??= g.window;
     await remember();
     let current = await check(g, true);
     for (let i = 0; starting && (!current.url || current.pendingUrl) && i < 40; i++) {
@@ -217,15 +206,13 @@ async function own(t, tab, url, starting = false) {
     await check(g);
     g.busy = false;
     report(t);
+    void chrome.storage.session.get("recentTabs").then(({recentTabs = []}) =>
+      chrome.storage.session.set({recentTabs: [g.tab, ...recentTabs.filter(id => id !== g.tab)].slice(0,64)})
+    ).catch(quiet);
     record(t, starting ? "open" : "share", g.origin);
     return { task: t.task, tab: g.tab };
   } catch (e) {
     if (tabs.get(g.tab) === g) await free(g, false);
-    else if (
-      g.group !== undefined &&
-      (await chrome.tabs.get(g.tab).catch(quiet))?.groupId === g.group
-    )
-      await chrome.tabs.ungroup(g.tab).catch(quiet);
     throw e;
   }
 }
@@ -283,6 +270,59 @@ async function run(t, msg) {
     badge();
   }
 }
+// Relay group IDs identify tasks, independently of Brave's visual tab groups.
+const opening = new Set();
+async function openOrResume(t, raw) {
+  const target = new URL(raw);
+  if (opening.has(target.href))
+    throw new ActionError("Opening this page already. Check browser_list.");
+  opening.add(target.href);
+  try {
+    const [all, current, stored] = await Promise.all([
+      chrome.tabs.query({groupId: -1, windowType: "normal"}),
+      chrome.tabs.query({active: true, lastFocusedWindow: true}),
+      chrome.storage.session.get("recentTabs"),
+    ]);
+    live(t);
+    const focus = current[0];
+    const recent = stored.recentTabs ?? [];
+    const home = target.href === target.origin + "/";
+    const matches = all.filter(tab => !tab.incognito && !tab.discarded &&
+      webURL(tab.url) && new URL(tab.url).origin === target.origin);
+    const exact = matches.filter(tab => tab.url === target.href);
+    // Never substitute another resource for a deep link. A site's home URL
+    // can resume the active or previously used page without navigating it.
+    const pool = exact.length ? exact : home ? matches.filter(tab =>
+      tab.id === focus?.id || recent.includes(tab.id)) : [];
+    const score = tab => tab.id === focus?.id ? 1000 :
+      recent.includes(tab.id) ? 500 - recent.indexOf(tab.id) :
+      (tab.windowId === focus?.windowId ? 2 : 0) + Number(tab.active);
+    pool.sort((a,b) => score(b) - score(a) || b.lastAccessed - a.lastAccessed);
+    const candidate = pool.find(tab => !tab.pendingUrl && !tabs.has(tab.id) && !cleaning.has(tab.id));
+    if (!candidate && pool.length)
+      throw new ActionError("Matching tab busy or loading. Use browser_list or retry.");
+    let result;
+    if (candidate) {
+      t.shared = true;
+      result = await own(t, candidate, candidate.url);
+    } else {
+      const tab = await chrome.tabs.create({url: "about:blank", active: false});
+      try {
+        result = await own(t, tab, target.href, true);
+      } catch (error) {
+        const unused = await chrome.tabs.get(tab.id).catch(quiet);
+        if (unused?.url === "about:blank" && !unused.pendingUrl && !unused.active &&
+            unused.groupId === -1 && unused.windowId === tab.windowId)
+          await chrome.tabs.remove(tab.id).catch(quiet);
+        throw error;
+      }
+    }
+    live(t);
+    return result;
+  } finally {
+    opening.delete(target.href);
+  }
+}
 async function dispatch(msg) {
   if (msg.type === "pong") return;
   if (msg.type === "resolved") return lookups.get(msg.id)?.(msg.allowed === true);
@@ -305,6 +345,10 @@ async function dispatch(msg) {
     stage.done = msg.last;
     return send({ type: "staged", group, id, offset: stage.size, done: msg.last });
   }
+  if (t && (type === "open" || type === "request")) {
+    // A retry must not tear down the task that is already attached.
+    return send({type:"result", group, id, error:"Task already active. Use browser_list."});
+  }
   const reply = (payload) => send({ type: "result", group, id, ...payload });
   const timeout = setTimeout(() => {
     if (t) {
@@ -323,8 +367,7 @@ async function dispatch(msg) {
         badge();
         return;
       }
-      const tab = await chrome.tabs.create({ url: "about:blank", active: false });
-      const result = await own(t, tab, url, true);
+      const result = await openOrResume(t, url);
       await reply({ result });
     } else if (type === "run" && t) {
       const result = await run(t, msg);
@@ -456,7 +499,7 @@ async function init() {
   for (const g of owned) {
     if ((await chrome.tabs.get(g.tab).catch(quiet))?.groupId === g.group) {
       await chrome.debugger.detach({ tabId: g.tab }).catch(quiet);
-      await chrome.tabs.ungroup(g.tab).catch(quiet);
+      // Never change a group the user may have created.
     }
   }
   await remember();

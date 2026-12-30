@@ -180,7 +180,8 @@ try {
   b.tab = second.tab;
   const getTab = (id) => popup.evaluate((id) => chrome.tabs.get(id), id);
   assert.equal((await getTab(a.tab)).active, false);
-  assert.notEqual((await getTab(a.tab)).groupId, (await getTab(b.tab)).groupId);
+  assert.equal((await getTab(a.tab)).groupId, -1);
+  assert.equal((await getTab(b.tab)).groupId, -1);
   assert.deepEqual(
     (await al("browser_list"))[0].tasks.map((t) => t.task),
     [a.task],
@@ -389,6 +390,12 @@ try {
   await wait(async () => (await al("browser_list"))[0].tasks[0]?.tabs[0] === perId);
   al.end();
   await wait(async () => (await getTab(perId)).groupId === -1);
+  assert(!personal.isClosed());
+  await wait(async () => !(await state()).tasks.length);
+  const resumed = await open(bo, t, "/personal");
+  assert.equal(resumed.tab, perId);
+  assert((await bo("browser_close", t)).closed);
+  assert.equal((await getTab(perId)).groupId, -1);
   assert(!personal.isClosed());
   const bad = await open(bo, t, "/redirect");
   assert(bad.error);

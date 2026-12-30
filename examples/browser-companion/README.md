@@ -1,6 +1,6 @@
 # Browser Companion for T3 Code · 0.5.3
 
-This standalone community example connects one trusted Chromium profile to agents on a single-user T3 host. One explicit authorization allows background work with that profile’s signed-in accounts, including screenshots and uploads. Each MCP connection owns its tasks. A task is a named tab group. Start a fresh T3 thread for an independent MCP session.
+This standalone community example connects one trusted Chromium profile to agents on a single-user T3 host. One explicit authorization allows background work with that profile’s signed-in accounts, including screenshots and uploads. Each MCP connection owns its tasks. A task tracks tabs by ID without creating a visible tab group. Start a fresh T3 thread for an independent MCP session.
 
 ## Set up the server
 
@@ -54,10 +54,10 @@ Install registers a visible, limited, interactive-user logon task and starts the
 ## Work in a task
 
 - Call `browser_list` for the stable ID, connection, pause, last contact and your own tasks. An empty list means no pairing.
-- Call `browser_open` with `browser`, a short non-sensitive `task` name and a public `url`. This opens a background tab. Use the returned `tab` with the same task and connection. `browser_list` also reports child tabs created by page navigation in the same window. Chrome may foreground site-created tabs. Tabs manually added to a group never acquire a grant.
-- To use an existing tab, call `browser_request` with the same three fields. Ask the user to match the code and select the exact ungrouped URL, then approve in the extension within two minutes. No personal tab list is exposed. After approval, the agent can navigate and close that tab.
+- Call `browser_open` with `browser`, a short non-sensitive `task` name and a public `url`. This reuses an ungrouped tab at the exact address, preferring the active tab. For a site root it can resume the active or recently used tab on that origin without navigating. Otherwise it opens a background tab. Use the returned `tab` with the same task and connection. `browser_list` also reports child tabs created by page navigation in the same window. Chrome may foreground site-created tabs. Tabs manually added to a group never acquire a grant.
+- To request explicit approval for an existing tab, call `browser_request` with the same three fields. Ask the user to match the code and select the exact ungrouped URL, then approve in the extension within two minutes. No personal tab list is exposed. After approval, the agent can navigate that tab.
 - Call `browser_run` with `browser`, `task`, `tab` and `steps`. At most eight ordered steps run in 30 seconds. Different tabs can run concurrently. A busy tab rejects a second batch. The relay times out after 32 seconds. Earlier steps may already have taken effect.
-- `browser_release` leaves the task’s tabs open and ungrouped. `browser_close` closes the owned tabs of that task. Both take `browser` and `task`. MCP disconnect, loss of a group or debugger, Stop and Pause remove control.
+- `browser_release` leaves the task’s tabs open and ungrouped. `browser_close` closes only tabs opened directly by the task and leaves borrowed tabs open. Both take `browser` and `task`. MCP disconnect, moving a tab into a group, debugger detachment, Stop and Pause remove control.
 
 Start with `[{"action":"snapshot"}]`. Use the latest references from visible controls, including open shadow roots and accessible HTTP(S) frames. A new snapshot replaces refs. Responses include up to 120 controls, 32 frames and 16,000 characters of text. Example steps follow.
 
@@ -84,7 +84,7 @@ No agent-supplied JavaScript, raw debugger, cookie, storage or clipboard tool is
 | ------------- | ------------------------------------------------------------------------------------------------------- |
 | debugger      | Tab-specific CDP input, isolated DOM checks, frames, screenshots, document interception and diagnostics |
 | tabs          | Verify exact URL, navigation state and tab ownership                                                    |
-| tabGroups     | Name groups, verify membership and ungroup released tabs                                                |
+| tabGroups     | Legacy permission retained for existing installations                                                  |
 | webNavigation | Associate browser-created navigation targets with an owned source tab                                   |
 | storage       | Pairing, pause, bounded history and worker cleanup                                                      |
 | alarms        | Wake the worker to reconnect                                                                            |

@@ -122,7 +122,7 @@ try {
     return entry?.connected && entry.browser;
   });
   async function check(task, act, expected) {
-    const { tab, error } = await call("browser_open", { browser, task, url: origin + "/" });
+    const { tab, error } = await call("browser_open", { browser, task, url: origin + "/?task=" + encodeURIComponent(task) });
     assert(tab, error);
     const run = (...steps) => call("browser_run", { browser, task, tab, steps });
     const { items } = (await run({ action: "snapshot" })).results[0];

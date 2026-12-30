@@ -201,7 +201,7 @@ try {
   };
   const browser = await until(connected);
   const open = async (task) => {
-    const { tab, error } = await call("browser_open", { browser, task, url: origin + "/" });
+    const { tab, error } = await call("browser_open", { browser, task, url: origin + "/?task=" + encodeURIComponent(task) });
     assert(tab, error);
     const run = async (...steps) => {
       for (;;) {
@@ -331,7 +331,7 @@ try {
   assert(!sent.error, sent.error);
   const others = await Promise.all(
     ["notebook révisé.ipynb", "large.zip"].map(async (path) => {
-      const page = await call("browser_open", { browser, task: "Parallel " + path, url: origin + "/" });
+      const page = await call("browser_open", { browser, task: "Parallel " + path, url: origin + "/?parallel=" + encodeURIComponent(path) });
       const other = { browser, task: "Parallel " + path, tab: page.tab };
       const snap = await call("browser_run", { ...other, steps: [{ action: "snapshot" }] });
       const { ref } = snap.results[0].items.find((i) => i.type === "file");
